@@ -160,6 +160,8 @@ data class JobEntry(
     @SerialName("chapters_translated") val chaptersTranslated: Int = 0,
     val status: JobStatus = JobStatus(),
     @SerialName("problem_counts") val problemCounts: List<ProblemCount> = emptyList(),
+    /** The key of the novel a finished job was for, if it is in the library. */
+    val novel: String? = null,
 ) {
     val englishTitle: String? get() = translatedTitle ?: status.novelTranslatedTitle
     val originalTitle: String? get() = title ?: status.novelTitle
@@ -171,6 +173,10 @@ data class JobEntry(
     val active: Boolean get() = state in setOf("waiting", "running", "needs_review")
     val finished: Boolean get() = state in setOf("done", "failed", "cancelled")
 }
+
+/** The finished jobs loaded, latest first, and how many there are in all. */
+@Serializable
+data class FinishedJobs(val total: Int = 0, val jobs: List<JobEntry> = emptyList())
 
 /** How many times a job met one kind of problem. */
 @Serializable

@@ -4,9 +4,12 @@ import android.Manifest
 import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -17,7 +20,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
-import androidx.compose.material.icons.outlined.ClearAll
+import androidx.compose.material.icons.outlined.ExpandLess
+import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.TaskAlt
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
@@ -28,7 +32,6 @@ import androidx.compose.material3.ExposedDropdownMenuBox
 import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ExposedDropdownMenuAnchorType
@@ -44,6 +47,7 @@ import androidx.compose.material3.Button
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -51,10 +55,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 
@@ -207,29 +216,70 @@ private val stateLabels = mapOf(
     "cancelled" to "Cancelled",
 )
 
+/** How many finished jobs to load at a time. */
+private const val FINISHED_PAGE = 20
+
+/** What the jobs screen shows. */
+private data class JobLists(
+    /** The finish mark taken when the screen opened. */
+    val mark: ULong,
+    /** Unfinished jobs, and those finished since the mark, newest first. */
+    val queued: List<JobEntry>,
+    /** How many finished before the mark. They only ever go (run again or removed), so this tells of changes. */
+    val finished: Int,
+)
+
+/**
+ * The job queue, newest first, and below it the finished jobs, loaded a few at a time.
+ * Jobs that finish while the screen is open keep their place until it is opened again.
+ */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun JobsScreen(backend: Backend, navigator: Navigator) {
-    val jobs = rememberLoader(backend, refreshOn = setOf(Change.Queue)) { call<List<JobEntry>> { jobs() } }
+    var mark by remember { mutableStateOf<ULong?>(null) }
+    val jobs = rememberLoader(backend, refreshOn = setOf(Change.Queue)) {
+        val from = mark ?: withContext(Dispatchers.IO) { core.finishMark() }.also { mark = it }
+        JobLists(
+            mark = from,
+            queued = call { jobsSince(from) },
+            finished = call<FinishedJobs> { finishedJobs(from, 0u) }.total,
+        )
+    }
     val (scope, snackbar) = rememberActions()
+    var expanded by remember { mutableStateOf(false) }
+    var limit by remember { mutableIntStateOf(FINISHED_PAGE) }
+    var finished by remember { mutableStateOf(emptyList<JobEntry>()) }
+    LaunchedEffect(expanded, limit, jobs.value?.finished) {
+        val from = jobs.value?.mark
+        finished = if (!expanded || from == null) {
+            emptyList()
+        } else {
+            try {
+                backend.call<FinishedJobs> { finishedJobs(from, limit.toUInt()) }.jobs
+            } catch (error: BackendException) {
+                snackbar.showSnackbar(error.message ?: "Failed")
+                return@LaunchedEffect
+            }
+        }
+    }
     var adding by remember { mutableStateOf(false) }
 
-    fun action(name: String, id: Long = 0) {
+    fun action(name: String, id: Long) {
         scope.act(snackbar) { backend.perform { jobAction(name, id.toULong()) } }
+    }
+
+    /** Opens a finished job's novel in the reader, where it was left off. */
+    fun read(key: String) {
+        scope.act(snackbar) {
+            val chapter = backend.call<NovelDetail> { novel(key) }.novel.resumeChapter
+                ?: throw BackendException("No chapters have been downloaded yet")
+            navigator.push(Screen.Reader(key, chapter))
+        }
     }
 
     Scaffold(
         topBar = {
-            TopAppBar(
-                title = { Text("Jobs") },
-                actions = {
-                    if (jobs.value.orEmpty().any { it.finished }) {
-                        IconButton(onClick = { action("clear_finished") }) {
-                            Icon(Icons.Outlined.ClearAll, contentDescription = "Clear finished")
-                        }
-                    }
-                },
-            )
+            TopAppBar(title = { Text("Jobs") })
         },
         snackbarHost = { SnackbarHost(snackbar) },
         floatingActionButton = {
@@ -240,8 +290,8 @@ fun JobsScreen(backend: Backend, navigator: Navigator) {
             )
         },
     ) { padding ->
-        Loaded(jobs, Modifier.padding(padding)) { list ->
-            if (list.isEmpty()) {
+        Loaded(jobs, Modifier.padding(padding)) { lists ->
+            if (lists.queued.isEmpty() && lists.finished == 0) {
                 Message(
                     title = "No jobs",
                     text = "Jobs download a novel's chapters, find character names and translate them. They run one at a time, and keep going in the background.",
@@ -252,15 +302,33 @@ fun JobsScreen(backend: Backend, navigator: Navigator) {
             }
             LazyColumn(
                 Modifier.fillMaxSize().padding(padding),
-                contentPadding = androidx.compose.foundation.layout.PaddingValues(16.dp),
+                // Room at the end for the Add Job button.
+                contentPadding = PaddingValues(start = 16.dp, top = 16.dp, end = 16.dp, bottom = 96.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                items(list, key = { it.id }) { job ->
+                fun cards(list: List<JobEntry>) = items(list, key = { it.id }) { job ->
                     JobCard(
                         job,
                         onAction = { action(it, job.id) },
                         onReview = { navigator.push(Screen.Review(job.id)) },
+                        onRead = ::read,
                     )
+                }
+                // A job run again may still be among the finished ones until they reload.
+                val queued = lists.queued.mapTo(HashSet()) { it.id }
+                cards(lists.queued)
+                if (lists.finished > 0) {
+                    item(key = "finished") {
+                        FinishedHeader(lists.finished, expanded) {
+                            expanded = !expanded
+                            limit = FINISHED_PAGE
+                        }
+                    }
+                }
+                cards(finished.filter { it.id !in queued })
+                if (expanded && finished.size in limit..<lists.finished) {
+                    // Scrolled to the end of those loaded: load more.
+                    item(key = "more") { LaunchedEffect(limit) { limit += FINISHED_PAGE } }
                 }
             }
         }
@@ -280,7 +348,22 @@ fun JobsScreen(backend: Backend, navigator: Navigator) {
 }
 
 @Composable
-private fun JobCard(job: JobEntry, onAction: (String) -> Unit, onReview: () -> Unit) {
+private fun FinishedHeader(count: Int, expanded: Boolean, onToggle: () -> Unit) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clickable(role = Role.Button, onClick = onToggle)
+            .semantics { stateDescription = if (expanded) "Expanded" else "Collapsed" }
+            .padding(vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text("Finished Jobs ($count)", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+        Icon(if (expanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore, contentDescription = null)
+    }
+}
+
+@Composable
+private fun JobCard(job: JobEntry, onAction: (String) -> Unit, onReview: () -> Unit, onRead: (String) -> Unit) {
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text(job.displayTitle, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -345,12 +428,13 @@ private fun JobCard(job: JobEntry, onAction: (String) -> Unit, onReview: () -> U
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (job.finished) job.novel?.let { Button(onClick = { onRead(it) }) { Text("Read Now") } }
                 when (job.state) {
                     "needs_review" -> Button(onClick = onReview) { Text("Review Names") }
                     "running" -> OutlinedButton(onClick = { onAction("pause") }) { Text("Pause") }
                     "paused", "held" -> Button(onClick = { onAction("resume") }) { Text("Resume") }
-                    "failed", "cancelled" -> Button(onClick = { onAction("retry") }) { Text("Retry") }
+                    "failed", "cancelled" -> OutlinedButton(onClick = { onAction("retry") }) { Text("Retry") }
                 }
                 if (!job.finished) {
                     TextButton(onClick = { onAction("cancel") }) { Text("Cancel") }
