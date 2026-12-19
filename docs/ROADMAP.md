@@ -208,8 +208,13 @@ Known limitations, accepted for v1:
   `cargo build -p tsundoku-desktop`. The bridge is thin: views are plain Rust in
   `views.rs`, tested without Qt, and reach QML as JSON.
 - Jobs go through `tsundoku_core::queue::JobQueue`: one job runs at a time, and the queue
-  is saved to `queue.json` in the device's data directory, so it survives restarts (a running job
+  is saved to `jobs.sqlite3` in the device's data directory, so it survives restarts (a running job
   starts again; a paused one comes back on hold). The queue is device-local and never syncs.
+  A `queue.json` from before moves in when the database is first made.
+- The jobs page lists the queue newest first, with the finished jobs in a section below that
+  loads them from the database as it is scrolled. They are kept until removed. A job that
+  finishes while the page is open keeps its place until the page is opened again: the page
+  notes a `FinishMark` when it opens, and asks for what finished before and after it.
 - Just-in-time translation (`translation.mode = "jit"`, the default, shared by sync): a job
   downloads every chapter but scouts and translates only the first, with no name review.
   The readers report each chapter they open (`App::chapter_opened`); if it is translated and

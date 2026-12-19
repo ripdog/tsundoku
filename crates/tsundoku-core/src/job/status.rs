@@ -48,8 +48,6 @@ pub struct JobStatus {
     pub phase: Option<JobPhase>,
     /// The novel's original title, once known.
     pub novel_title: Option<String>,
-    /// The novel's address, as the library keeps it, once known.
-    pub novel_url: Option<String>,
     /// The novel's English title, once known.
     pub novel_translated_title: Option<String>,
     /// The latest step, as a sentence.
@@ -114,9 +112,8 @@ impl JobStatus {
                     self.total = 0;
                 }
             }
-            JobEvent::NovelFound { title, url, .. } => {
+            JobEvent::NovelFound { title, .. } => {
                 self.novel_title = Some(title.clone());
-                self.novel_url = Some(url.clone());
             }
             JobEvent::ChapterListFetched { chapters: None } => {
                 self.done = 0;

@@ -1,8 +1,13 @@
 //! A persistent queue that runs jobs one at a time.
 //!
-//! Entries survive restarts: the queue is saved to a JSON file after every
+//! Entries survive restarts: the queue is saved to a SQLite file after every
 //! change. A job that was running when the app quit starts again from the
 //! top, which is cheap because jobs skip work already in the library.
+//!
+//! Finished jobs are kept for good (until removed), but only in the file: see
+//! [`JobQueue::finished`].
+
+mod store;
 
 use crate::config::Config;
 use crate::error::ConfigError;
@@ -13,14 +18,12 @@ use crate::progress::Reporter;
 use crate::scrapers::ScraperRegistry;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use store::QueueStore;
 use thiserror::Error;
 use tokio::sync::Notify;
 use tsundoku_store::SharedLibrary;
-
-/// Finished entries kept in the queue; older ones are dropped.
-const MAX_FINISHED: usize = 50;
 
 /// Identifies a queue entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -74,6 +77,10 @@ pub struct QueueEntry {
     /// The novel's original title, once known.
     #[serde(default)]
     pub title: Option<String>,
+    /// The novel's address, as the library keeps it, once known. The job may have
+    /// been given another form of it.
+    #[serde(default)]
+    pub novel_url: Option<String>,
     /// The novel's English title, once known.
     #[serde(default)]
     pub translated_title: Option<String>,
@@ -99,7 +106,7 @@ impl QueueEntry {
     /// Whether the job is for the novel at `url`.
     pub fn is_for(&self, url: &str) -> bool {
         let same = |other: &str| other.trim_end_matches('/') == url.trim_end_matches('/');
-        same(&self.spec.url) || self.status.novel_url.as_deref().is_some_and(same)
+        same(&self.spec.url) || self.novel_url.as_deref().is_some_and(same)
     }
 
     /// Whether the job is running, or waiting its turn, and so will get somewhere
@@ -111,7 +118,7 @@ impl QueueEntry {
         )
     }
 
-    /// Puts a finished entry back in line.
+    /// Makes a finished entry ready to run again.
     fn restart(&mut self) {
         self.state = EntryState::Waiting;
         self.error = None;
@@ -130,7 +137,22 @@ pub enum QueueEvent {
     Progress(QueueId),
 }
 
-/// Why the queue could not be opened.
+/// A point in the order jobs finish in: those finished so far come before it, the rest
+/// after. A page that notes one when it opens can keep showing what finishes meanwhile
+/// where it was, apart from the jobs that had finished already.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FinishMark(pub u64);
+
+/// Some of the finished jobs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FinishedPage {
+    /// How many there are in all.
+    pub total: usize,
+    /// The ones that finished last, latest first.
+    pub entries: Vec<QueueEntry>,
+}
+
+/// Why the queue could not be opened, read or changed.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum QueueError {
@@ -152,6 +174,15 @@ pub enum QueueError {
         #[source]
         source: serde_json::Error,
     },
+    /// The queue's database failed.
+    #[error("The job queue's database failed")]
+    Storage(#[from] rusqlite::Error),
+    /// A saved job could not be read or written.
+    #[error("A job in the queue is invalid")]
+    Entry(#[source] serde_json::Error),
+    /// A newer version of Tsundoku wrote the queue.
+    #[error("The job queue was saved by a newer version of Tsundoku; update this one")]
+    TooNew,
 }
 
 /// Loads the configuration each job runs with, so settings changes apply to the next job.
@@ -163,7 +194,8 @@ pub type RegistryFactory = Arc<dyn Fn(&Config) -> ScraperRegistry + Send + Sync>
 /// What a queue needs to run jobs.
 #[derive(Clone)]
 pub struct QueueSetup {
-    /// File the queue is saved to; `None` keeps it in memory only.
+    /// SQLite file the queue is saved to; `None` keeps it in memory only. When it is
+    /// first made, the jobs in a `queue.json` beside it move in.
     pub path: Option<PathBuf>,
     /// The library jobs write to.
     pub library: SharedLibrary,
@@ -202,28 +234,27 @@ struct Shared {
     setup: QueueSetup,
     data: Mutex<Data>,
     wake: Notify,
-    /// Serialises saves; holds the version last written.
-    saved: Mutex<u64>,
 }
 
-#[derive(Default)]
 struct Data {
+    /// The unfinished entries, in queue order, which is the order of their ids.
     entries: Vec<QueueEntry>,
-    next_id: u64,
-    version: u64,
+    store: QueueStore,
+    /// Everything that finished since the queue opened comes after this.
+    opened: FinishMark,
     controller: Option<(QueueId, JobController)>,
 }
 
 impl Data {
     /// Adds a waiting entry at the end.
     fn push(&mut self, spec: JobSpec) -> QueueId {
-        self.next_id += 1;
-        let id = QueueId(self.next_id);
+        let id = self.store.new_id();
         self.entries.push(QueueEntry {
             id,
             spec,
             state: EntryState::Waiting,
             title: None,
+            novel_url: None,
             translated_title: None,
             problems: BTreeMap::new(),
             error: None,
@@ -232,6 +263,14 @@ impl Data {
             status: JobStatus::default(),
         });
         id
+    }
+
+    /// Puts a finished entry back in line, where it was.
+    fn requeue(&mut self, mut entry: QueueEntry) {
+        entry.restart();
+        self.entries.retain(|other| other.id != entry.id);
+        let place = self.entries.partition_point(|other| other.id < entry.id);
+        self.entries.insert(place, entry);
     }
 
     fn entry(&mut self, id: QueueId) -> Option<&mut QueueEntry> {
@@ -246,25 +285,13 @@ impl Data {
     }
 }
 
-/// The queue file's contents.
-#[derive(Serialize, Deserialize)]
-struct Saved {
-    next_id: u64,
-    entries: Vec<QueueEntry>,
-}
-
 impl JobQueue {
     /// Opens the queue, restoring saved entries, and starts running jobs on the
     /// current tokio runtime. Entries that were running start again.
     pub fn open(setup: QueueSetup) -> Result<Self, QueueError> {
-        let mut data = Data::default();
-        if let Some(path) = &setup.path
-            && let Some(saved) = load(path)?
-        {
-            data.next_id = saved.next_id;
-            data.entries = saved.entries;
-        }
-        for entry in &mut data.entries {
+        let store = QueueStore::open(setup.path.as_deref())?;
+        let mut entries = store.unfinished()?;
+        for entry in &mut entries {
             entry.state = match entry.state {
                 EntryState::Running | EntryState::NeedsReview => EntryState::Waiting,
                 EntryState::Paused => EntryState::Held,
@@ -274,17 +301,50 @@ impl JobQueue {
 
         let shared = Arc::new(Shared {
             setup,
-            data: Mutex::new(data),
+            data: Mutex::new(Data {
+                entries,
+                opened: store.mark(),
+                store,
+                controller: None,
+            }),
             wake: Notify::new(),
-            saved: Mutex::new(0),
         });
         tokio::spawn(run(Arc::clone(&shared)));
         Ok(Self { shared })
     }
 
-    /// A snapshot of every entry, in queue order.
+    /// A snapshot of every unfinished entry, in queue order.
     pub fn entries(&self) -> Vec<QueueEntry> {
         self.shared.lock().entries.clone()
+    }
+
+    /// The point after every job finished so far.
+    pub fn finish_mark(&self) -> FinishMark {
+        self.shared.lock().store.mark()
+    }
+
+    /// The unfinished entries and those finished after `mark`, in queue order.
+    pub fn entries_since(&self, mark: FinishMark) -> Result<Vec<QueueEntry>, QueueError> {
+        let data = self.shared.lock();
+        let mut entries = data.store.finished_after(mark)?;
+        entries.extend(data.entries.iter().cloned());
+        entries.sort_by_key(|entry| entry.id);
+        Ok(entries)
+    }
+
+    /// Up to `limit` of the jobs finished before `mark`, the latest first.
+    pub fn finished(&self, mark: FinishMark, limit: usize) -> Result<FinishedPage, QueueError> {
+        self.shared.lock().store.finished(mark, limit)
+    }
+
+    /// How many jobs failed since the queue opened and were not run again or removed.
+    pub fn recent_failures(&self) -> Result<usize, QueueError> {
+        let data = self.shared.lock();
+        let finished = data.store.finished_after(data.opened)?;
+        Ok(finished
+            .iter()
+            .filter(|entry| entry.state == EntryState::Failed)
+            .count())
     }
 
     /// Adds a job to the end of the queue.
@@ -298,35 +358,32 @@ impl JobQueue {
     /// reader. Adds a job with `spec` unless an unfinished one may translate the
     /// chapter already. If such a job failed it is tried again; if the user
     /// cancelled it, it stays cancelled. Returns whether a job was started.
-    pub fn ensure_chapter(&self, url: &str, number: u32, spec: JobSpec) -> bool {
+    pub fn ensure_chapter(
+        &self,
+        url: &str,
+        number: u32,
+        spec: JobSpec,
+    ) -> Result<bool, QueueError> {
         let started = self.shared.change(|data| {
             if data.entries.iter().any(|entry| {
                 !entry.state.is_finished() && entry.is_for(url) && entry.spec.may_translate(number)
             }) {
-                return false;
+                return Ok::<_, QueueError>(false);
             }
-            // The newest job for just this chapter says how the last try went.
-            match data
-                .entries
-                .iter_mut()
-                .rev()
-                .find(|entry| entry.spec == spec)
-            {
-                Some(entry) if entry.state == EntryState::Cancelled => false,
-                Some(entry) if entry.state == EntryState::Failed => {
-                    entry.restart();
-                    true
-                }
+            // The last job for just this chapter says how that try went.
+            match data.store.last_finished_with(&spec)? {
+                Some(entry) if entry.state == EntryState::Cancelled => return Ok(false),
+                Some(entry) if entry.state == EntryState::Failed => data.requeue(entry),
                 _ => {
                     data.push(spec);
-                    true
                 }
             }
-        });
+            Ok(true)
+        })?;
         if started {
             self.shared.wake.notify_one();
         }
-        started
+        Ok(started)
     }
 
     /// Holds a waiting entry, or pauses a running one at the next chapter boundary.
@@ -385,31 +442,34 @@ impl JobQueue {
         });
     }
 
-    /// Puts a finished entry back in the queue.
-    pub fn retry(&self, id: QueueId) {
+    /// Puts a finished entry back in the queue, in its old place.
+    pub fn retry(&self, id: QueueId) -> Result<(), QueueError> {
         self.shared.change(|data| {
-            if let Some(entry) = data.entry(id)
-                && entry.state.is_finished()
-            {
-                entry.restart();
+            let unsaved = data
+                .entries
+                .iter()
+                .find(|entry| entry.id == id && entry.state.is_finished())
+                .cloned();
+            let entry = match unsaved {
+                Some(entry) => Some(entry),
+                None => data.store.finished_entry(id)?,
+            };
+            if let Some(entry) = entry {
+                data.requeue(entry);
             }
-        });
+            Ok::<_, QueueError>(())
+        })?;
         self.shared.wake.notify_one();
+        Ok(())
     }
 
-    /// Removes an entry that is not running.
-    pub fn remove(&self, id: QueueId) {
+    /// Removes an entry that is not running, finished or not.
+    pub fn remove(&self, id: QueueId) -> Result<(), QueueError> {
         self.shared.change(|data| {
             data.entries
                 .retain(|entry| entry.id != id || entry.state.is_active());
-        });
-    }
-
-    /// Removes every finished entry.
-    pub fn clear_finished(&self) {
-        self.shared.change(|data| {
-            data.entries.retain(|entry| !entry.state.is_finished());
-        });
+            data.store.remove_finished(id)
+        })
     }
 
     /// Tells a job waiting for a name review that the review file is ready.
@@ -425,80 +485,23 @@ impl Shared {
         self.data.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Applies a change to the entries, saves them, and reports it.
+    /// Applies a change to the entries, saves them, and reports it. Finished entries
+    /// leave memory once saved.
     fn change<R>(&self, change: impl FnOnce(&mut Data) -> R) -> R {
-        let (result, saved) = {
+        let result = {
             let mut data = self.lock();
-            let result = change(&mut data);
-            trim_finished(&mut data.entries);
-            data.version += 1;
-            let saved = Saved {
-                next_id: data.next_id,
-                entries: data.entries.clone(),
-            };
-            (result, (data.version, saved))
+            let data = &mut *data;
+            let result = change(data);
+            // A failed save never stops jobs: everything stays in memory, and the
+            // next change saves it.
+            if data.store.save(&data.entries).is_ok() {
+                data.entries.retain(|entry| !entry.state.is_finished());
+            }
+            result
         };
-        self.save(saved);
         self.setup.events.report(QueueEvent::EntriesChanged);
         result
     }
-
-    /// Writes the queue, unless a newer version was already written.
-    fn save(&self, (version, saved): (u64, Saved)) {
-        let Some(path) = &self.setup.path else { return };
-        let mut last = self.saved.lock().unwrap_or_else(PoisonError::into_inner);
-        if *last >= version {
-            return;
-        }
-        *last = version;
-        // A failed save only loses queue state across a restart; never stop jobs for it.
-        let _ = write(path, &saved);
-    }
-}
-
-/// Drops the oldest finished entries beyond the limit.
-fn trim_finished(entries: &mut Vec<QueueEntry>) {
-    let finished = entries
-        .iter()
-        .filter(|entry| entry.state.is_finished())
-        .count();
-    let mut excess = finished.saturating_sub(MAX_FINISHED);
-    entries.retain(|entry| {
-        if excess > 0 && entry.state.is_finished() {
-            excess -= 1;
-            false
-        } else {
-            true
-        }
-    });
-}
-
-fn load(path: &Path) -> Result<Option<Saved>, QueueError> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(source) => {
-            return Err(QueueError::Load {
-                path: path.to_path_buf(),
-                source,
-            });
-        }
-    };
-    serde_json::from_str(&text)
-        .map(Some)
-        .map_err(|source| QueueError::Parse {
-            path: path.to_path_buf(),
-            source,
-        })
-}
-
-fn write(path: &Path, saved: &Saved) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let temporary = path.with_extension("json.tmp");
-    std::fs::write(&temporary, serde_json::to_vec_pretty(saved)?)?;
-    std::fs::rename(&temporary, path)
 }
 
 /// Formats an error with its causes, as one line.
@@ -567,7 +570,8 @@ async fn run_entry(shared: &Arc<Shared>, id: QueueId, spec: JobSpec) {
         let Some(state) = data.entry(id).map(|entry| entry.state) else {
             return;
         };
-        if state == EntryState::Cancelled {
+        // Cancelled already, and perhaps put back in line.
+        if !state.is_active() {
             return;
         }
         let (handle, events) = job::spawn(config, registry, shared.setup.library.clone(), spec);
@@ -595,8 +599,9 @@ async fn run_entry(shared: &Arc<Shared>, id: QueueId, spec: JobSpec) {
                 saved = true;
             }
             match &event {
-                JobEvent::NovelFound { title, .. } => {
+                JobEvent::NovelFound { title, url, .. } => {
                     entry.title = Some(title.clone());
+                    entry.novel_url = Some(url.clone());
                     saved = true;
                 }
                 JobEvent::NovelTitleTranslated { title } => {

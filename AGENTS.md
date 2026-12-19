@@ -75,7 +75,7 @@ crates/
 │       ├── name_mapping.rs # Name extraction and mapping
 │       ├── name_scout.rs   # LLM name extraction
 │       ├── import.rs       # `tsundoku import`: old story folders into the library
-│       ├── queue.rs        # Persistent job queue: one job at a time (desktop app)
+│       ├── queue.rs        # Persistent job queue: one job at a time; queue/store.rs: its SQLite file
 │       ├── sync.rs         # Shared settings bridge, sync for frontends
 │       ├── work_queue.rs   # Durable SQLite task queue
 │       └── scrapers/

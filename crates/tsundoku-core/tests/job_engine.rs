@@ -861,7 +861,9 @@ async fn imported_novel_continues_without_redoing_work() {
 
 use tsundoku_core::llm::ProblemKind;
 use tsundoku_core::progress::Reporter;
-use tsundoku_core::queue::{EntryState, JobQueue, QueueEntry, QueueEvent, QueueSetup};
+use tsundoku_core::queue::{
+    EntryState, FinishMark, JobQueue, QueueEntry, QueueError, QueueEvent, QueueId, QueueSetup,
+};
 
 struct QueueHarness {
     queue: JobQueue,
@@ -873,7 +875,7 @@ impl QueueHarness {
         let (tx, changes) = tokio::sync::mpsc::unbounded_channel();
         let scraper = scraper.clone();
         let setup = QueueSetup {
-            path: Some(root.join("queue.json")),
+            path: Some(root.join("jobs.sqlite3")),
             library: SharedLibrary::new(open_library(root)),
             load_config: Arc::new(move || Ok(config.clone())),
             registry: Arc::new(move |_: &Config| scraper.registry()),
@@ -885,10 +887,15 @@ impl QueueHarness {
         }
     }
 
+    /// Every entry, finished or not, in queue order.
+    fn entries(&self) -> Vec<QueueEntry> {
+        self.queue.entries_since(FinishMark(0)).unwrap()
+    }
+
     /// Waits until the entries satisfy `ready`.
     async fn until(&mut self, ready: impl Fn(&[QueueEntry]) -> bool) -> Vec<QueueEntry> {
         loop {
-            let entries = self.queue.entries();
+            let entries = self.entries();
             if ready(&entries) {
                 return entries;
             }
@@ -923,10 +930,76 @@ async fn queue_runs_jobs_one_after_another_and_saves_them() {
     assert_eq!(entries[1].chapters_translated, 0);
     assert_eq!(entries[0].title.as_deref(), Some("偽の小説"));
 
-    let saved: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(root.path().join("queue.json")).unwrap())
-            .unwrap();
-    assert_eq!(saved["entries"][1]["state"], "done");
+    // Both are still there when the queue is opened again.
+    assert!(harness.queue.entries().is_empty());
+    let reopened = QueueHarness::open(
+        root.path(),
+        config(root.path(), &translator, None),
+        &two_chapters(),
+    );
+    assert!(reopened.queue.entries().is_empty());
+    let saved = reopened.entries();
+    assert_eq!(saved.len(), 2);
+    assert_eq!(state(&saved, 1), EntryState::Done);
+    assert_eq!(saved[0].title.as_deref(), Some("偽の小説"));
+    assert_eq!(saved[0].novel_url.as_deref(), Some(NOVEL_URL));
+}
+
+fn ids(entries: &[QueueEntry]) -> Vec<u64> {
+    entries.iter().map(|entry| entry.id.0).collect()
+}
+
+#[tokio::test]
+async fn finished_jobs_come_in_pages_apart_from_those_finished_since_a_mark() {
+    let root = tempfile::tempdir().unwrap();
+    let translator = translation_api().await;
+    let mut harness = QueueHarness::open(
+        root.path(),
+        config(root.path(), &translator, None),
+        &two_chapters(),
+    );
+    let queue = harness.queue.clone();
+    let done = |entries: &[QueueEntry]| entries.iter().all(|entry| entry.state == EntryState::Done);
+    for _ in 0..3 {
+        queue.enqueue(spec_without_scout());
+    }
+    harness.until(done).await;
+
+    let mark = queue.finish_mark();
+    let page = queue.finished(mark, 2).unwrap();
+    assert_eq!((page.total, ids(&page.entries)), (3, vec![3, 2]));
+    assert_eq!(queue.finished(mark, 0).unwrap().total, 3);
+    assert!(queue.entries_since(mark).unwrap().is_empty());
+
+    // A job that finishes after the mark stays with the unfinished ones.
+    let held = queue.enqueue(spec_without_scout());
+    queue.pause(held);
+    queue.enqueue(spec_without_scout());
+    harness
+        .until(|entries| state(entries, 4) == EntryState::Done)
+        .await;
+    assert_eq!(ids(&queue.entries()), [4]);
+    assert_eq!(ids(&queue.entries_since(mark).unwrap()), [4, 5]);
+    assert_eq!(queue.finished(mark, 10).unwrap().total, 3);
+    assert_eq!(
+        ids(&queue.finished(queue.finish_mark(), 10).unwrap().entries),
+        [5, 3, 2, 1]
+    );
+
+    // So does one from before it that is run again.
+    queue.retry(QueueId(1)).unwrap();
+    assert_eq!(queue.finished(mark, 10).unwrap().total, 2);
+    harness
+        .until(|entries| state(entries, 0) == EntryState::Done)
+        .await;
+    assert_eq!(ids(&queue.entries_since(mark).unwrap()), [1, 4, 5]);
+
+    // Removing the last one to finish does not move the mark back.
+    let before = queue.finish_mark();
+    queue.remove(QueueId(1)).unwrap();
+    assert_eq!(queue.finish_mark(), before);
+    queue.remove(QueueId(2)).unwrap();
+    assert_eq!(ids(&queue.finished(before, 10).unwrap().entries), [5, 3]);
 }
 
 #[tokio::test]
@@ -956,7 +1029,7 @@ async fn held_entries_wait_and_cancel_moves_on() {
         .await;
     assert_eq!(state(&entries, 1), EntryState::Held);
     tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(state(&harness.queue.entries(), 1), EntryState::Held);
+    assert_eq!(state(&harness.entries(), 1), EntryState::Held);
 
     harness.queue.resume(held);
     let entries = harness
@@ -964,36 +1037,75 @@ async fn held_entries_wait_and_cancel_moves_on() {
         .await;
     assert_eq!(entries[1].chapters_translated, 1);
 
-    harness.queue.clear_finished();
-    assert!(harness.queue.entries().is_empty());
+    harness.queue.remove(hanging).unwrap();
+    harness.queue.remove(held).unwrap();
+    assert!(harness.entries().is_empty());
 }
 
 #[tokio::test]
-async fn reopened_queue_restarts_running_jobs_and_keeps_paused_ones_held() {
+async fn the_old_queue_file_moves_in_and_reopening_restarts_running_jobs() {
     let root = tempfile::tempdir().unwrap();
     let translator = translation_api().await;
+    let old = root.path().join("queue.json");
     std::fs::write(
-        root.path().join("queue.json"),
+        &old,
         format!(
-            r#"{{"next_id": 2, "entries": [
+            r#"{{"next_id": 7, "entries": [
                 {{"id": 1, "spec": {{"url": "{NOVEL_URL}", "scout": {{"enabled": false}}}}, "state": "running"}},
-                {{"id": 2, "spec": {{"url": "{NOVEL_URL}"}}, "state": "paused"}}
+                {{"id": 2, "spec": {{"url": "{NOVEL_URL}"}}, "state": "paused"}},
+                {{"id": 4, "spec": {{"url": "{NOVEL_URL}"}}, "state": "failed", "error": "No"}},
+                {{"id": 5, "spec": {{"url": "{NOVEL_URL}"}}, "state": "done"}}
             ]}}"#
         ),
     )
     .unwrap();
 
-    let mut harness = QueueHarness::open(
-        root.path(),
-        config(root.path(), &translator, None),
-        &two_chapters(),
-    );
+    let config = config(root.path(), &translator, None);
+    let mut harness = QueueHarness::open(root.path(), config.clone(), &two_chapters());
+    assert!(!old.exists());
+    let page = harness
+        .queue
+        .finished(harness.queue.finish_mark(), 10)
+        .unwrap();
+    assert_eq!(ids(&page.entries), [5, 4]);
+    assert_eq!(page.entries[1].error.as_deref(), Some("No"));
+    // Only failures since the queue opened are news.
+    assert_eq!(harness.queue.recent_failures().unwrap(), 0);
+
     let entries = harness
         .until(|entries| state(entries, 0) == EntryState::Done)
         .await;
     assert_eq!(state(&entries, 1), EntryState::Held);
     let id = harness.queue.enqueue(spec_without_scout());
-    assert_eq!(id.0, 3);
+    assert_eq!(id.0, 8);
+
+    // The held job is still held the next time.
+    drop(harness);
+    let harness = QueueHarness::open(root.path(), config, &two_chapters());
+    assert_eq!(state(&harness.entries(), 1), EntryState::Held);
+}
+
+#[tokio::test]
+async fn an_unreadable_old_queue_file_is_an_error_and_stays() {
+    let root = tempfile::tempdir().unwrap();
+    let old = root.path().join("queue.json");
+    std::fs::write(&old, "{").unwrap();
+    let (tx, _changes) = tokio::sync::mpsc::unbounded_channel();
+    let setup = || {
+        QueueSetup::new(
+            Some(root.path().join("jobs.sqlite3")),
+            SharedLibrary::new(open_library(root.path())),
+            Reporter::from(tx.clone()),
+        )
+    };
+    // The second try must not take the file for imported.
+    for _ in 0..2 {
+        assert!(matches!(
+            JobQueue::open(setup()),
+            Err(QueueError::Parse { .. })
+        ));
+    }
+    assert!(old.exists());
 }
 
 #[tokio::test]
@@ -1018,7 +1130,10 @@ async fn queue_reports_failures_and_retries() {
         "{error}"
     );
 
-    harness.queue.retry(id);
+    assert_eq!(harness.queue.recent_failures().unwrap(), 1);
+
+    harness.queue.retry(id).unwrap();
+    assert_eq!(harness.queue.recent_failures().unwrap(), 0);
     harness
         .until(|entries| state(entries, 0) == EntryState::Failed)
         .await;
@@ -1075,14 +1190,8 @@ async fn queue_counts_problems_and_keeps_the_translated_title() {
             .into_iter()
             .collect()
     );
-    let saved: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(root.path().join("queue.json")).unwrap())
-            .unwrap();
-    assert_eq!(saved["entries"][0]["problems"]["refusal"], 1);
-    assert_eq!(saved["entries"][0]["translated_title"], "Translated");
-
     // Retrying starts the count again.
-    harness.queue.retry(id);
+    harness.queue.retry(id).unwrap();
     let entries = harness
         .until(|entries| state(entries, 0) == EntryState::Done)
         .await;
@@ -1132,11 +1241,11 @@ async fn an_unfinished_review_is_asked_for_again_when_the_job_runs_again() {
     harness
         .until(|entries| state(entries, 0) == EntryState::Cancelled)
         .await;
-    harness.queue.retry(id);
+    harness.queue.retry(id).unwrap();
     harness
         .until(|entries| state(entries, 0) == EntryState::NeedsReview)
         .await;
-    assert_eq!(harness.queue.entries()[0].chapters_translated, 0);
+    assert_eq!(harness.entries()[0].chapters_translated, 0);
 
     // The same after the app is closed while waiting: the reopened queue runs it again.
     drop(harness);
@@ -1152,7 +1261,7 @@ async fn an_unfinished_review_is_asked_for_again_when_the_job_runs_again() {
     assert_eq!(entries[0].chapters_translated, 2);
 
     // Once accepted, a later run with nothing new to scout goes straight on.
-    harness.queue.retry(id);
+    harness.queue.retry(id).unwrap();
     harness
         .until(|entries| state(entries, 0) == EntryState::Done)
         .await;
@@ -1246,7 +1355,7 @@ async fn the_next_chapter_is_queued_once_and_translated_without_review() {
     );
     harness.queue.enqueue(jit_spec());
     // The first job covers chapter 1 and no other.
-    let first = &harness.queue.entries()[0];
+    let first = &harness.entries()[0];
     assert!(first.is_for("fake://novel/n1/") && !first.is_for("fake://novel/n2"));
     assert!(first.spec.may_translate(1) && !first.spec.may_translate(2));
     harness
@@ -1254,8 +1363,8 @@ async fn the_next_chapter_is_queued_once_and_translated_without_review() {
         .await;
 
     let next = || JobSpec::next_chapter(NOVEL_URL, 2);
-    assert!(harness.queue.ensure_chapter(NOVEL_URL, 2, next()));
-    assert!(!harness.queue.ensure_chapter(NOVEL_URL, 2, next()));
+    assert!(harness.queue.ensure_chapter(NOVEL_URL, 2, next()).unwrap());
+    assert!(!harness.queue.ensure_chapter(NOVEL_URL, 2, next()).unwrap());
     let entries = harness
         .until(|entries| state(entries, 1) == EntryState::Done)
         .await;
@@ -1280,13 +1389,13 @@ async fn the_next_chapter_is_tried_again_after_failing_but_not_after_a_cancel() 
         spec.scout.enabled = false;
         spec
     };
-    assert!(harness.queue.ensure_chapter(NOVEL_URL, 2, next()));
+    assert!(harness.queue.ensure_chapter(NOVEL_URL, 2, next()).unwrap());
     harness
         .until(|entries| state(entries, 0) == EntryState::Failed)
         .await;
 
     // A failed try runs again in place, rather than piling up.
-    assert!(harness.queue.ensure_chapter(NOVEL_URL, 2, next()));
+    assert!(harness.queue.ensure_chapter(NOVEL_URL, 2, next()).unwrap());
     let entries = harness
         .until(|entries| state(entries, 0) == EntryState::Failed)
         .await;
@@ -1299,11 +1408,16 @@ async fn the_next_chapter_is_tried_again_after_failing_but_not_after_a_cancel() 
     // Nothing is awaited between these, so the queue cannot start the job yet.
     let id = harness.queue.enqueue(third.clone());
     harness.queue.pause(id);
-    assert!(!harness.queue.ensure_chapter(NOVEL_URL, 3, third.clone()));
-    assert!(!harness.queue.entries()[1].is_under_way());
+    assert!(
+        !harness
+            .queue
+            .ensure_chapter(NOVEL_URL, 3, third.clone())
+            .unwrap()
+    );
+    assert!(!harness.entries()[1].is_under_way());
     harness.queue.cancel(id);
-    assert!(!harness.queue.ensure_chapter(NOVEL_URL, 3, third));
-    assert_eq!(harness.queue.entries().len(), 2);
+    assert!(!harness.queue.ensure_chapter(NOVEL_URL, 3, third).unwrap());
+    assert_eq!(harness.entries().len(), 2);
 }
 
 #[tokio::test]

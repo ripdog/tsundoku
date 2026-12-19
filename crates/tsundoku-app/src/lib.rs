@@ -20,7 +20,7 @@ use tsundoku_core::import::{self, ImportEvent};
 use tsundoku_core::job::JobSpec;
 use tsundoku_core::library_file::{self, Opening};
 use tsundoku_core::progress::Reporter;
-use tsundoku_core::queue::{JobQueue, QueueEvent, QueueId, QueueSetup};
+use tsundoku_core::queue::{FinishMark, JobQueue, QueueEntry, QueueEvent, QueueId, QueueSetup};
 use tsundoku_store::{Library, NovelKey, SharedLibrary, TranslationId};
 use tsundoku_sync::KeyStore;
 use tsundoku_sync::engine::SyncListener;
@@ -77,10 +77,8 @@ pub enum JobAction {
     Cancel,
     /// Run a failed or cancelled job again.
     Retry,
-    /// Remove a finished job from the list.
+    /// Remove a job that is not running.
     Remove,
-    /// Remove every finished job (the id is ignored).
-    ClearFinished,
 }
 
 impl std::str::FromStr for JobAction {
@@ -144,7 +142,7 @@ impl App {
             .build()
             .context("Failed to start the async runtime")?;
         // The queue and dictionaries belong to this device, wherever the library is.
-        let queue_path = data_dir.join("queue.json");
+        let queue_path = data_dir.join("jobs.sqlite3");
         let dictionary = AppDictionary::new(data_dir.join("dictionaries"), setup.on_dictionary);
         let (queue, sync) = {
             let _runtime = runtime.enter();
@@ -214,8 +212,8 @@ impl App {
 
     /// The home page: novels read most recently, and the queue's state.
     pub fn home(&self) -> Result<views::HomeView> {
-        let entries = self.queue.entries();
-        self.library(|library| views::home(library, &entries))
+        let jobs = views::JobCounts::of(&self.queue.entries(), self.queue.recent_failures()?);
+        self.library(|library| views::home(library, jobs))
     }
 
     /// A novel and its chapters.
@@ -276,7 +274,7 @@ impl App {
         };
         let mut spec = JobSpec::next_chapter(url.as_str(), next);
         spec.scout.enabled = config.scout_api_config().is_ok();
-        Ok(self.queue.ensure_chapter(&url, next, spec))
+        Ok(self.queue.ensure_chapter(&url, next, spec)?)
     }
 
     /// The matching row after flipping languages at `row` (and `fraction` into it).
@@ -349,9 +347,42 @@ impl App {
         Ok(())
     }
 
-    /// Every queue entry.
+    /// Every unfinished job, in the order they run.
     pub fn jobs(&self) -> Vec<views::EntryView> {
-        views::queue(self.queue.entries())
+        views::queue(self.queue.entries(), &[])
+    }
+
+    /// The point after every job finished so far. The jobs page takes it when it opens:
+    /// see [`App::jobs_since`].
+    pub fn finish_mark(&self) -> u64 {
+        self.queue.finish_mark().0
+    }
+
+    /// The unfinished jobs and those that finished after `mark`, newest first: a job
+    /// that finishes while the page is open stays where it is.
+    pub fn jobs_since(&self, mark: u64) -> Result<Vec<views::EntryView>> {
+        let mut entries = self.queue.entries_since(FinishMark(mark))?;
+        entries.reverse();
+        self.with_novels(entries)
+    }
+
+    /// Up to `limit` of the jobs that finished before `mark`, the latest first.
+    pub fn finished_jobs(&self, mark: u64, limit: u32) -> Result<views::FinishedView> {
+        let page = self.queue.finished(FinishMark(mark), limit as usize)?;
+        Ok(views::FinishedView {
+            total: page.total,
+            jobs: self.with_novels(page.entries)?,
+        })
+    }
+
+    /// Views of `entries`, with the library's novels for the finished ones.
+    fn with_novels(&self, entries: Vec<QueueEntry>) -> Result<Vec<views::EntryView>> {
+        let novels = if entries.iter().any(|entry| entry.state.is_finished()) {
+            self.library(|library| library.novels())?
+        } else {
+            Vec::new()
+        };
+        Ok(views::queue(entries, &novels))
     }
 
     /// Adds a job; returns its id.
@@ -367,9 +398,8 @@ impl App {
             JobAction::Pause => self.queue.pause(id),
             JobAction::Resume => self.queue.resume(id),
             JobAction::Cancel => self.queue.cancel(id),
-            JobAction::Retry => self.queue.retry(id),
-            JobAction::Remove => self.queue.remove(id),
-            JobAction::ClearFinished => self.queue.clear_finished(),
+            JobAction::Retry => self.queue.retry(id)?,
+            JobAction::Remove => self.queue.remove(id)?,
         }
         Ok(())
     }
@@ -487,10 +517,7 @@ mod tests {
     #[test]
     fn job_actions_parse_from_their_names() {
         assert_eq!("pause".parse::<JobAction>().unwrap(), JobAction::Pause);
-        assert_eq!(
-            "clear_finished".parse::<JobAction>().unwrap(),
-            JobAction::ClearFinished
-        );
+        assert_eq!("retry".parse::<JobAction>().unwrap(), JobAction::Retry);
         assert!("explode".parse::<JobAction>().is_err());
     }
 

@@ -176,15 +176,32 @@ pub mod qobject {
             part: &QString,
         ) -> QString;
 
-        /// Every queue entry.
+        /// Every unfinished job, in the order they run.
         #[qinvokable]
         fn jobs(self: &Backend) -> QString;
+
+        /// The point after every job finished so far, for the jobs page to take when
+        /// it opens.
+        #[qinvokable]
+        #[cxx_name = "finishMark"]
+        fn finish_mark(self: &Backend) -> i32;
+
+        /// The unfinished jobs and those that finished after `mark`, newest first.
+        #[qinvokable]
+        #[cxx_name = "jobsSince"]
+        fn jobs_since(self: &Backend, mark: i32) -> QString;
+
+        /// Up to `limit` of the jobs that finished before `mark`, latest first, and how
+        /// many there are in all.
+        #[qinvokable]
+        #[cxx_name = "finishedJobs"]
+        fn finished_jobs(self: &Backend, mark: i32, limit: i32) -> QString;
 
         /// Adds a job from a JSON request.
         #[qinvokable]
         fn enqueue(self: &Backend, request: &QString) -> QString;
 
-        /// `pause`, `resume`, `cancel`, `retry`, `remove` or `clear_finished`.
+        /// `pause`, `resume`, `cancel`, `retry` or `remove`.
         #[qinvokable]
         #[cxx_name = "jobAction"]
         fn job_action(self: &Backend, action: &QString, id: i32) -> QString;
@@ -595,6 +612,22 @@ impl qobject::Backend {
 
     fn jobs(&self) -> QString {
         respond(running().map(App::jobs))
+    }
+
+    fn finish_mark(&self) -> i32 {
+        running().map_or(0, |app| {
+            i32::try_from(app.finish_mark()).unwrap_or(i32::MAX)
+        })
+    }
+
+    fn jobs_since(&self, mark: i32) -> QString {
+        respond(running().and_then(|app| app.jobs_since(mark.max(0) as u64)))
+    }
+
+    fn finished_jobs(&self, mark: i32, limit: i32) -> QString {
+        respond(
+            running().and_then(|app| app.finished_jobs(mark.max(0) as u64, limit.max(0) as u32)),
+        )
     }
 
     fn enqueue(&self, request: &QString) -> QString {

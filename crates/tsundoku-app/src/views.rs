@@ -151,21 +151,23 @@ pub struct JobCounts {
     pub waiting: usize,
     /// Stopped until names are reviewed.
     pub needs_review: usize,
-    /// Stopped with an error and still in the queue.
+    /// Stopped with an error since the app started, and not run again or removed.
     pub failed: usize,
 }
 
 impl JobCounts {
-    /// Counts the queue's entries by state.
-    pub fn of(entries: &[QueueEntry]) -> Self {
-        let mut counts = Self::default();
+    /// Counts the unfinished jobs by state; `failed` ones are no longer among them.
+    pub fn of(entries: &[QueueEntry], failed: usize) -> Self {
+        let mut counts = Self {
+            failed,
+            ..Self::default()
+        };
         for entry in entries {
             match entry.state {
                 EntryState::Running | EntryState::Paused => counts.running += 1,
                 EntryState::Waiting | EntryState::Held => counts.waiting += 1,
                 EntryState::NeedsReview => counts.needs_review += 1,
-                EntryState::Failed => counts.failed += 1,
-                // Done or cancelled.
+                // Finished.
                 _ => {}
             }
         }
@@ -186,7 +188,7 @@ pub struct HomeView {
 }
 
 /// The home page: novels to go on reading, and the state of the library and queue.
-pub fn home(library: &Library, entries: &[QueueEntry]) -> Result<HomeView> {
+pub fn home(library: &Library, jobs: JobCounts) -> Result<HomeView> {
     let all = novels(library, LibrarySort::Read)?;
     let novel_count = all.len();
     let recent = all
@@ -218,7 +220,7 @@ pub fn home(library: &Library, entries: &[QueueEntry]) -> Result<HomeView> {
     Ok(HomeView {
         recent,
         novels: novel_count,
-        jobs: JobCounts::of(entries),
+        jobs,
     })
 }
 
@@ -673,6 +675,17 @@ pub struct EntryView {
     pub status: JobStatus,
     /// Problems met, most frequent first: "network errors: 3".
     pub problem_counts: Vec<ProblemCount>,
+    /// The key of the novel a finished job was for, if it is in the library.
+    pub novel: Option<String>,
+}
+
+/// The jobs page's list of finished jobs, as far as it is loaded.
+#[derive(Debug, Clone, Serialize)]
+pub struct FinishedView {
+    /// How many there are in all.
+    pub total: usize,
+    /// The latest of them, latest first.
+    pub jobs: Vec<EntryView>,
 }
 
 /// How many times a job met one kind of problem.
@@ -686,8 +699,9 @@ pub struct ProblemCount {
     pub count: u32,
 }
 
-/// Every queue entry, in order.
-pub fn queue(entries: Vec<QueueEntry>) -> Vec<EntryView> {
+/// Views of `entries`, in the same order. `novels` is where to look for the novels of
+/// the finished ones.
+pub fn queue(entries: Vec<QueueEntry>, novels: &[Novel]) -> Vec<EntryView> {
     entries
         .into_iter()
         .map(|entry| {
@@ -701,7 +715,18 @@ pub fn queue(entries: Vec<QueueEntry>) -> Vec<EntryView> {
                 })
                 .collect();
             problem_counts.sort_by_key(|problem| std::cmp::Reverse(problem.count));
+            let novel = novels
+                .iter()
+                .filter(|_| entry.state.is_finished())
+                .find(|novel| {
+                    novel
+                        .source_url
+                        .as_deref()
+                        .is_some_and(|url| entry.is_for(url))
+                })
+                .map(|novel| novel.key.to_string());
             EntryView {
+                novel,
                 status: entry.status.clone(),
                 problem_counts,
                 entry,
@@ -827,6 +852,7 @@ mod tests {
             spec,
             state,
             title: None,
+            novel_url: None,
             translated_title: None,
             problems: BTreeMap::new(),
             error: None,
@@ -1038,7 +1064,12 @@ mod tests {
     fn home_offers_the_novels_read_last() {
         let (mut library, _, _) = library();
         // Never read: not offered.
-        assert!(home(&library, &[]).unwrap().recent.is_empty());
+        assert!(
+            home(&library, JobCounts::default())
+                .unwrap()
+                .recent
+                .is_empty()
+        );
 
         let at = |number| ReadingPosition {
             number,
@@ -1046,7 +1077,7 @@ mod tests {
             fraction: 0.0,
         };
         library.set_reading_position(&key(), at(1)).unwrap();
-        let view = home(&library, &[]).unwrap();
+        let view = home(&library, JobCounts::default()).unwrap();
         assert_eq!(view.novels, 1);
         assert_eq!(view.recent.len(), 1);
         let recent = &view.recent[0];
@@ -1057,7 +1088,7 @@ mod tests {
 
         // At chapter 2, which has only its original title.
         library.set_reading_position(&key(), at(2)).unwrap();
-        let view = home(&library, &[]).unwrap();
+        let view = home(&library, JobCounts::default()).unwrap();
         assert_eq!(view.recent[0].chapter_title.as_deref(), Some("第二話"));
 
         // Newest first, and no more than five.
@@ -1072,7 +1103,7 @@ mod tests {
                 .unwrap();
             library.set_reading_position(&other, at(1)).unwrap();
         }
-        let view = home(&library, &[]).unwrap();
+        let view = home(&library, JobCounts::default()).unwrap();
         assert_eq!(view.novels, RECENT_NOVELS + 1);
         let shown: Vec<_> = view
             .recent
@@ -1090,12 +1121,9 @@ mod tests {
             job(EntryState::Paused),
             job(EntryState::Waiting),
             job(EntryState::NeedsReview),
-            job(EntryState::Failed),
-            job(EntryState::Done),
-            job(EntryState::Cancelled),
         ];
         assert_eq!(
-            JobCounts::of(&entries),
+            JobCounts::of(&entries, 1),
             JobCounts {
                 running: 2,
                 waiting: 1,
@@ -1103,6 +1131,27 @@ mod tests {
                 failed: 1,
             }
         );
+    }
+
+    #[test]
+    fn finished_jobs_know_their_novel() {
+        let mut library = Library::open_in_memory().unwrap();
+        library
+            .set_novel_info(&key(), Some("題"), None, Some("https://x/n1"), None)
+            .unwrap();
+        let novels = library.novels().unwrap();
+        let novel = |url: &str, novel_url: Option<&str>, state| {
+            let mut job = entry(JobSpec::new(url), state);
+            job.novel_url = novel_url.map(str::to_string);
+            queue(vec![job], &novels).remove(0).novel
+        };
+        let expected = Some(key().to_string());
+        assert_eq!(novel("https://x/n1/", None, EntryState::Done), expected);
+        // Jobs can be given the address of a chapter, say.
+        let from_chapter = novel("https://x/n1/3", Some("https://x/n1"), EntryState::Failed);
+        assert_eq!(from_chapter, expected);
+        assert_eq!(novel("https://x/n2", None, EntryState::Done), None);
+        assert_eq!(novel("https://x/n1", None, EntryState::Running), None);
     }
 
     #[test]

@@ -93,14 +93,28 @@ fn opening_the_last_translated_chapter_queues_the_next() {
 
     // An untranslated chapter starts nothing; the last translated one does.
     assert!(!opened(2));
-    assert_eq!(value(app.jobs()), serde_json::json!([]));
+    let mark = app.finish_mark();
+    assert_eq!(value(app.jobs_since(mark)), serde_json::json!([]));
     assert!(opened(1));
-    let jobs = value(app.jobs());
+    // The job fails as soon as it runs, but stays on a page opened before.
+    let jobs = value(app.jobs_since(mark));
     assert_eq!(jobs.as_array().unwrap().len(), 1);
     let spec = &jobs[0]["spec"];
     assert_eq!((&spec["start"], &spec["end"]), (&2.into(), &2.into()));
     assert_eq!(spec["url"], "test://n1");
     assert_eq!(spec["scout"]["review"], false);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while value(app.jobs_since(mark))[0]["state"] != "failed" {
+        assert!(std::time::Instant::now() < deadline, "the job never failed");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(value(app.jobs()), serde_json::json!([]));
+    assert_eq!(value(app.finished_jobs(mark, 10))["total"], 0);
+    let finished = value(app.finished_jobs(app.finish_mark(), 10));
+    assert_eq!(finished["total"], 1);
+    // It leads to the novel.
+    assert_eq!(finished["jobs"][0]["novel"], "test:n1");
 
     let reader = value(app.reader("test:n1".into(), 1, None, false));
     assert_eq!(

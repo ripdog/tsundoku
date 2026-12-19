@@ -293,9 +293,25 @@ impl Tsundoku {
         respond(result)
     }
 
-    /// Every queue entry.
+    /// Every unfinished job, in the order they run.
     pub fn jobs(&self) -> String {
         respond(Ok(self.app.jobs()))
+    }
+
+    /// The point after every job finished so far, for the jobs screen to take when it opens.
+    pub fn finish_mark(&self) -> u64 {
+        self.app.finish_mark()
+    }
+
+    /// The unfinished jobs and those that finished after `mark`, newest first.
+    pub fn jobs_since(&self, mark: u64) -> String {
+        respond(self.app.jobs_since(mark))
+    }
+
+    /// Up to `limit` of the jobs that finished before `mark`, latest first, and how many
+    /// there are in all.
+    pub fn finished_jobs(&self, mark: u64, limit: u32) -> String {
+        respond(self.app.finished_jobs(mark, limit))
     }
 
     /// Adds a job, described as JSON (`url`, `start`, `end`, `mode`, `scout`, `review`, …).
@@ -307,7 +323,7 @@ impl Tsundoku {
         })())
     }
 
-    /// `pause`, `resume`, `cancel`, `retry`, `remove` or `clear_finished` a job.
+    /// `pause`, `resume`, `cancel`, `retry` or `remove` a job.
     pub fn job_action(&self, action: String, id: u64) -> String {
         respond((|| self.app.job_action(action.parse::<JobAction>()?, id))())
     }
