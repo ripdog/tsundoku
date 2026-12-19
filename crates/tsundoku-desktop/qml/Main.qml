@@ -145,7 +145,7 @@ Kirigami.ApplicationWindow {
     /// What the page beside the reader is called.
     readonly property string readerSideName:
         reader !== null && pageStack.depth > 2 ? "Chapter List"
-        : section === "home" ? "Home" : "Library"
+        : section === "home" ? "Home" : section === "jobs" ? "Jobs" : "Library"
 
     /// Shows or hides the page beside the reader. Without room for both, switches
     /// between the two.
@@ -362,8 +362,10 @@ Kirigami.ApplicationWindow {
         const novels = page === "" ? [] : (unwrap(Backend.novels("added")) || [])
         if (page === "library") {
             showLibrary()
-        } else if (page === "jobs") {
+        } else if (page === "jobs" || page === "finished-jobs") {
             showJobs()
+            if (page === "finished-jobs")
+                Qt.callLater(() => pageStack.currentItem.toggleFinished())
         } else if (page === "settings" || page === "prompts") {
             showSettings()
             if (page === "prompts")
