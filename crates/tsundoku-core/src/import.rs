@@ -4,9 +4,13 @@
 //! `Original/NNN - title.txt` (or `original.txt` for a one-shot) become source
 //! chapters, `NNN - title.txt` (or `oneshot.txt`) become translations, and the
 //! novel's names file supplies name votes, hand-picked names and scout coverage.
+//! Very old folders are named `[id] Title`, without the site; those whose ID is a
+//! Syosetu code are imported as Syosetu novels.
 //! Novels already in the library are left alone, so importing twice is safe.
 
-use crate::job::output::{ONESHOT_ORIGINAL, ONESHOT_TRANSLATED, ORIGINAL_DIR};
+use crate::job::output::{
+    ONESHOT_ORIGINAL, ONESHOT_TRANSLATED, ORIGINAL_DIR, parse_unlabeled_syosetu_folder,
+};
 use crate::name_mapping::NameMappingData;
 use crate::progress::Reporter;
 use crate::translator::split_lines;
@@ -26,9 +30,9 @@ pub const IMPORTED_MODEL: &str = "unknown (imported)";
 static FOLDER_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\[([^:\]]+): ([^\]]+)\] ?(.*)$").expect("Invalid FOLDER_REGEX"));
 
-/// `[id] Title`, the naming used before folders recorded the site.
-static LEGACY_FOLDER_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\[[^\]]+\]").expect("Invalid LEGACY_FOLDER_REGEX"));
+/// Any other name that starts with something in brackets.
+static BRACKETED_FOLDER_REGEX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\[[^\]]+\]").expect("Invalid BRACKETED_FOLDER_REGEX"));
 
 /// `NNN - title.txt`
 static CHAPTER_FILE_REGEX: LazyLock<Regex> =
@@ -73,9 +77,12 @@ pub enum SkipReason {
     /// The novel is already in the library.
     AlreadyInLibrary,
     /// The folder uses the old `[id] Title` naming, which does not say which
-    /// site the novel came from. Run a job for the novel once with the old
-    /// version, or rename the folder to `[site: id] Title`.
-    LegacyName,
+    /// site the novel came from, and the ID is not a Syosetu code. Rename the
+    /// folder to `[site: id] Title` to import it.
+    UnknownSite,
+    /// The folder uses the old `[id] Title` naming and holds no original text,
+    /// so there is nothing to attach translations to.
+    NoOriginals,
     /// A file could not be read; nothing from the folder was imported.
     Unreadable(String),
 }
@@ -137,7 +144,8 @@ pub fn import_blocking(
             folders.push(entry.file_name().to_string_lossy().into_owned());
         }
     }
-    folders.sort();
+    // Labeled folders first: if a novel also has an unlabeled one, that is older.
+    folders.sort_by_cached_key(|folder| (!FOLDER_REGEX.is_match(folder), folder.clone()));
 
     let mut report = ImportReport::default();
     for folder in folders {
@@ -166,13 +174,18 @@ fn import_folder(
     names_dir: &Path,
     folder: &str,
 ) -> Result<Option<Result<ImportedNovel, SkipReason>>, StoreError> {
-    let Some(captures) = FOLDER_REGEX.captures(folder) else {
-        return Ok(LEGACY_FOLDER_REGEX
+    let labeled = FOLDER_REGEX.captures(folder);
+    let is_labeled = labeled.is_some();
+    let (key, title) = if let Some(captures) = labeled {
+        let key = NovelKey::new(&captures[1], &captures[2]);
+        (key, captures[3].to_string())
+    } else if let Some((id, title)) = parse_unlabeled_syosetu_folder(folder) {
+        (NovelKey::new("syosetu", &id), title)
+    } else {
+        return Ok(BRACKETED_FOLDER_REGEX
             .is_match(folder)
-            .then_some(Err(SkipReason::LegacyName)));
+            .then_some(Err(SkipReason::UnknownSite)));
     };
-    let key = NovelKey::new(&captures[1], &captures[2]);
-    let title = captures[3].to_string();
 
     if library.novel(&key)?.is_some() {
         return Ok(Some(Err(SkipReason::AlreadyInLibrary)));
@@ -181,6 +194,10 @@ fn import_folder(
         Ok(loaded) => loaded,
         Err(message) => return Ok(Some(Err(SkipReason::Unreadable(message)))),
     };
+    // Adding an empty novel would let a job translate everything again.
+    if !is_labeled && loaded.originals.is_empty() {
+        return Ok(Some(Err(SkipReason::NoOriginals)));
+    }
     Ok(Some(Ok(loaded.write(library, folder)?)))
 }
 
@@ -424,7 +441,7 @@ mod tests {
             "Line one.\n\nLine three.\n",
         );
         write(&story.join("03 - Orphan.txt"), "No original.");
-        write(&out.join("[n2] Old Style/Original/1 - x.txt"), "x");
+        write(&out.join("[12345] Old Style/Original/1 - x.txt"), "x");
         write(&out.join("not a story/readme.txt"), "x");
         write(
             &names.join(if cfg!(windows) {
@@ -454,7 +471,7 @@ mod tests {
         assert_eq!(imported.unmatched_translations, vec!["3 - Orphan.txt"]);
         assert_eq!(
             report.skipped,
-            vec![("[n2] Old Style".to_string(), SkipReason::LegacyName)]
+            vec![("[12345] Old Style".to_string(), SkipReason::UnknownSite)]
         );
 
         let stored = library.novel(&novel()).unwrap().unwrap();
@@ -494,6 +511,73 @@ mod tests {
             SkipReason::AlreadyInLibrary
         )));
         assert_eq!(library.ops_since(library.device(), 0).unwrap().len(), ops);
+    }
+
+    #[test]
+    fn imports_unlabeled_folders_with_syosetu_codes() {
+        let root = tempfile::tempdir().unwrap();
+        let out = root.path().join("out");
+        let names = root.path().join("names");
+        write(&out.join("[n1234ab] Old/Original/1 - 一.txt"), "一");
+        write(&out.join("[n1234ab] Old/1 - One.txt"), "One");
+        write(&out.join("[123abc] No N/original.txt"), "本文");
+        write(&out.join("[123abc] No N/oneshot.txt"), "Text");
+        // The labeled folder is the newer one.
+        write(&out.join("[n5cd] Older Copy/Original/1 - 一.txt"), "古い");
+        write(
+            &out.join("[syosetu: n5cd] Newer Copy/Original/1 - 一.txt"),
+            "新しい",
+        );
+        write(&out.join("[n6ef] Only Translated/1 - One.txt"), "One");
+        write(
+            &names.join(if cfg!(windows) {
+                "syosetu - n1234ab.json"
+            } else {
+                "syosetu: n1234ab.json"
+            }),
+            r#"{
+                "names": {
+                    "太郎": {"part": "given", "votes": {"Taro": 1}, "english": "Taro", "count": 1}
+                },
+                "coverage": []
+            }"#,
+        );
+
+        let mut library = Library::open_in_memory().unwrap();
+        let report = import_blocking(&mut library, &out, &names, None).unwrap();
+
+        let imported: Vec<_> = report
+            .imported
+            .iter()
+            .map(|novel| (novel.novel.clone(), novel.translations, novel.names))
+            .collect();
+        let key = |id| NovelKey::new("syosetu", id);
+        assert_eq!(
+            imported,
+            vec![
+                (key("n5cd"), 0, 0),
+                (key("n123abc"), 1, 0),
+                (key("n1234ab"), 1, 1),
+            ]
+        );
+        let title = |id| library.novel(&key(id)).unwrap().unwrap().translated_title;
+        assert_eq!(title("n1234ab").as_deref(), Some("Old"));
+        assert_eq!(title("n5cd").as_deref(), Some("Newer Copy"));
+
+        assert_eq!(
+            report.skipped,
+            vec![
+                (
+                    "[n5cd] Older Copy".to_string(),
+                    SkipReason::AlreadyInLibrary
+                ),
+                (
+                    "[n6ef] Only Translated".to_string(),
+                    SkipReason::NoOriginals
+                ),
+            ]
+        );
+        assert!(library.novel(&key("n6ef")).unwrap().is_none());
     }
 
     #[test]

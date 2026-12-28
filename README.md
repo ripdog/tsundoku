@@ -271,7 +271,9 @@ This reads every `[site: id] Title` folder in `output_directory` (or a folder yo
 name: `tsundoku import ~/Novels`) along with its name mapping file, and adds them
 to the library. Imported translations are recorded with the model
 `unknown (imported)`. Folders named only `[id] Title`, from very old versions,
-are skipped with a warning; rename them to `[site: id] Title` to import them.
+are imported as Syosetu novels if the ID looks like a Syosetu code (`n1234ab`, or
+`1234ab` without the `n`). Any others are skipped with a warning; rename them to
+`[site: id] Title` to import them.
 Importing again skips novels already in the library.
 
 Until a novel is imported, running a job for it stops with a reminder instead of

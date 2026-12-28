@@ -1,6 +1,8 @@
 //! Story folder and file naming in the output directory.
 
+use regex::Regex;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 /// Longest file or folder name most filesystems accept, in bytes.
 pub(crate) const MAX_FILENAME_COMPONENT_BYTES: usize = 255;
@@ -15,6 +17,32 @@ pub(crate) const ONESHOT_TRANSLATED: &str = "oneshot.txt";
 /// Prefix of a story folder name: `[scraper: novel_id] `.
 pub(crate) fn folder_prefix(scraper_id: &str, novel_id: &str) -> String {
     format!("[{}: {}] ", scraper_id, novel_id)
+}
+
+/// `[id] Title`, the naming used before folders recorded the site.
+static UNLABELED_FOLDER_REGEX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\[([^:\]]+)\] ?(.*)$").expect("Invalid UNLABELED_FOLDER_REGEX"));
+
+/// A Syosetu novel code, with or without its leading `n`.
+static SYOSETU_CODE_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:n[0-9]+[a-z]*|[0-9]+[a-z]+)$").expect("Invalid SYOSETU_CODE_REGEX")
+});
+
+/// Reads an unlabeled `[id] Title` folder name whose ID is a Syosetu code, as
+/// `(novel ID, title)`. The ID is in the form Syosetu's URLs use (`n1234ab`).
+/// Other sites' IDs are all digits, so they never match.
+pub(crate) fn parse_unlabeled_syosetu_folder(folder: &str) -> Option<(String, String)> {
+    let captures = UNLABELED_FOLDER_REGEX.captures(folder)?;
+    let code = captures[1].trim().to_ascii_lowercase();
+    if !SYOSETU_CODE_REGEX.is_match(&code) {
+        return None;
+    }
+    let id = if code.starts_with('n') {
+        code
+    } else {
+        format!("n{code}")
+    };
+    Some((id, captures[2].to_string()))
 }
 
 /// Finds an existing story folder in `output_dir`, in the current or the
@@ -36,7 +64,14 @@ pub(crate) async fn find_story_folder(
             continue;
         }
         let name = entry.file_name().to_string_lossy().to_string();
-        if name.starts_with(&new_format_prefix) || name.starts_with(&old_format_prefix) {
+        let unlabeled_syosetu = || {
+            scraper_id == "syosetu"
+                && parse_unlabeled_syosetu_folder(&name).is_some_and(|(id, _)| id == novel_id)
+        };
+        if name.starts_with(&new_format_prefix)
+            || name.starts_with(&old_format_prefix)
+            || unlabeled_syosetu()
+        {
             return Some(name);
         }
     }
@@ -213,10 +248,28 @@ mod tests {
         assert_eq!(chapter_number(7, 9), "7");
     }
 
+    #[test]
+    fn unlabeled_folders_with_syosetu_codes_are_recognized() {
+        let parse = |folder| parse_unlabeled_syosetu_folder(folder);
+        let novel = |id: &str, title: &str| Some((id.to_string(), title.to_string()));
+
+        assert_eq!(parse("[n1234ab] A Story"), novel("n1234ab", "A Story"));
+        assert_eq!(parse("[123abc] A Story"), novel("n123abc", "A Story"));
+        assert_eq!(parse("[N1234AB]A Story"), novel("n1234ab", "A Story"));
+        assert_eq!(parse("[n1234ab]"), novel("n1234ab", ""));
+
+        // Kakuyomu and Pixiv IDs, labeled folders, and other bracketed names.
+        assert_eq!(parse("[1177354054880000000] A Story"), None);
+        assert_eq!(parse("[syosetu: n1234ab] A Story"), None);
+        assert_eq!(parse("[Some Group] A Story"), None);
+        assert_eq!(parse("n1234ab A Story"), None);
+    }
+
     #[tokio::test]
     async fn finds_current_and_legacy_story_folders() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("[n999] Legacy")).unwrap();
+        std::fs::create_dir(dir.path().join("[123abc] No N")).unwrap();
         std::fs::create_dir(dir.path().join("[syosetu: n1] Current")).unwrap();
 
         assert_eq!(
@@ -230,6 +283,12 @@ mod tests {
                 .await
                 .as_deref(),
             Some("[n999] Legacy")
+        );
+        assert_eq!(
+            find_story_folder(dir.path(), "syosetu", "n123abc")
+                .await
+                .as_deref(),
+            Some("[123abc] No N")
         );
         assert_eq!(find_story_folder(dir.path(), "syosetu", "n2").await, None);
     }

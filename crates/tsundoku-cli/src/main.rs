@@ -337,10 +337,14 @@ async fn run_import(output_dir: Option<PathBuf>) -> Result<()> {
             }
             ImportEvent::Skipped {
                 folder,
-                reason: SkipReason::LegacyName,
+                reason: SkipReason::UnknownSite,
             } => console.warning(&format!(
-                "{folder}: old folder name without the site; rename it to \"[site: id] Title\" to import it"
+                "{folder}: the folder name does not say which site it is from; rename it to \"[site: id] Title\" to import it"
             )),
+            ImportEvent::Skipped {
+                folder,
+                reason: SkipReason::NoOriginals,
+            } => console.warning(&format!("{folder}: not imported: it holds no original text")),
             ImportEvent::Skipped {
                 folder,
                 reason: SkipReason::Unreadable(error),
