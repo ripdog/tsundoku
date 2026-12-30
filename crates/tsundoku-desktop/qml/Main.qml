@@ -432,7 +432,11 @@ Kirigami.ApplicationWindow {
     }
 
     function reviewNames(jobId) {
-        pageStack.push(nameReviewPage, { jobId: jobId })
+        // Already open, perhaps with changes.
+        if (pageStack.lastItem !== null && pageStack.lastItem.jobId === jobId)
+            pageStack.currentIndex = pageStack.depth - 1
+        else
+            pageStack.push(nameReviewPage, { jobId: jobId })
     }
 
     /// Opens the add-job dialog, optionally for a known novel to translate again,

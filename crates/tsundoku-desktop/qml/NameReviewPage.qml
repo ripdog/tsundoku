@@ -24,7 +24,10 @@ Kirigami.ScrollablePage {
     }
 
     function submit() {
-        if (applicationWindow().unwrap(Backend.submitReview(jobId, JSON.stringify(rows))) !== null) {
+        const response = Backend.submitReview(jobId, JSON.stringify(rows))
+        // There is no value to tell success by.
+        applicationWindow().unwrap(response)
+        if (JSON.parse(response).ok) {
             applicationWindow().showPassiveNotification("Names saved; translation continues")
             applicationWindow().pageStack.pop()
         }
