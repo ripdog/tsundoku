@@ -146,6 +146,21 @@ pub enum OpKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         as_of: Option<Hlc>,
     },
+    /// Puts a novel in the trash, or takes it out again. Last-writer-wins.
+    Trash {
+        /// Novel.
+        novel: NovelKey,
+        /// Whether it is in the trash.
+        trashed: bool,
+    },
+    /// Deletes a novel for good: every op about it made before this one counts for
+    /// nothing, and is erased from the log.
+    PurgeNovel {
+        /// Novel.
+        novel: NovelKey,
+    },
+    /// What is left in the log of an op about a novel that was deleted for good.
+    Erased,
     /// Sets a shared setting, such as an API model or prompt. Last-writer-wins per key.
     Setting {
         /// Dotted key, e.g. `api.model`.
@@ -156,6 +171,25 @@ pub enum OpKind {
 }
 
 impl OpKind {
+    /// The novel this op is about, if it is about one.
+    pub fn novel(&self) -> Option<&NovelKey> {
+        match self {
+            OpKind::NovelInfo { novel, .. }
+            | OpKind::SourceChapter { novel, .. }
+            | OpKind::Translation { novel, .. }
+            | OpKind::PreferTranslation { novel, .. }
+            | OpKind::NameVote { novel, .. }
+            | OpKind::NameOverride { novel, .. }
+            | OpKind::ScoutCoverage { novel, .. }
+            | OpKind::ScoutLimit { novel, .. }
+            | OpKind::ReadingPosition { novel, .. }
+            | OpKind::ChaptersRead { novel, .. }
+            | OpKind::Trash { novel, .. }
+            | OpKind::PurgeNovel { novel } => Some(novel),
+            OpKind::Erased | OpKind::Setting { .. } => None,
+        }
+    }
+
     /// Blobs this op refers to, which must be present before it is applied.
     pub fn blobs(&self) -> Vec<&BlobHash> {
         match self {

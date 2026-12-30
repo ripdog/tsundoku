@@ -471,3 +471,188 @@ fn each_chapter_keeps_its_own_place_and_mark() {
     assert_eq!(merged, b.chapter_progress(&novel()).unwrap());
     assert_eq!(merged, c.chapter_progress(&novel()).unwrap());
 }
+
+/// A library with one translated and partly read chapter of [`novel`].
+fn stocked() -> Library {
+    let mut library = Library::open_in_memory().unwrap();
+    library
+        .set_novel_info(
+            &novel(),
+            Some("題"),
+            Some("Title"),
+            Some("https://x/n1"),
+            None,
+        )
+        .unwrap();
+    let source = library
+        .add_source_chapter(&novel(), 1, "一", None, "本文")
+        .unwrap();
+    library
+        .add_translation(translation(&source, "m", "Text"))
+        .unwrap();
+    library
+        .add_name_votes(&novel(), &[("名".into(), "Mei".into(), "given".into())])
+        .unwrap();
+    library
+        .set_name(&novel(), "名", Some("May"), "given")
+        .unwrap();
+    library.add_scout_coverage(&novel(), &[1]).unwrap();
+    library.set_scout_limit(&novel(), Some(5)).unwrap();
+    library
+        .set_reading_position(
+            &novel(),
+            ReadingPosition {
+                number: 1,
+                paragraph: 0,
+                fraction: 0.5,
+            },
+        )
+        .unwrap();
+    library
+}
+
+/// Asserts that nothing of [`novel`] is left.
+fn assert_gone(library: &Library) {
+    assert!(library.novel(&novel()).unwrap().is_none());
+    assert!(library.novels().unwrap().is_empty());
+    assert!(library.trashed_novels().unwrap().is_empty());
+    assert!(library.chapters(&novel()).unwrap().is_empty());
+    assert!(library.translations(&novel(), 1).unwrap().is_empty());
+    assert!(library.name_mapping(&novel()).unwrap().is_empty());
+    assert!(library.scout_coverage(&novel()).unwrap().is_empty());
+    assert_eq!(library.scout_limit(&novel()).unwrap(), None);
+    assert_eq!(library.reading_position(&novel()).unwrap(), None);
+    assert!(library.chapter_progress(&novel()).unwrap().is_empty());
+    let source = tsundoku_store::BlobHash::of("本文".as_bytes());
+    assert!(!library.has_blob(&source).unwrap());
+}
+
+#[test]
+fn a_trashed_novel_is_out_of_the_library_until_it_is_restored() {
+    let mut library = stocked();
+    assert!(library.set_trashed(&novel(), true).unwrap());
+    assert!(!library.set_trashed(&novel(), true).unwrap(), "no news");
+    assert!(library.novels().unwrap().is_empty());
+    assert!(library.novel(&novel()).unwrap().is_some());
+    let trashed = library.trashed_novels().unwrap();
+    assert_eq!(trashed[0].0.key, novel());
+    assert!(trashed[0].1 > 0);
+
+    let mut other = Library::open_in_memory().unwrap();
+    sync(&library, &mut other);
+    assert!(other.is_trashed(&novel()).unwrap());
+    assert!(other.set_trashed(&novel(), false).unwrap());
+    sync(&other, &mut library);
+    assert_eq!(library.novels().unwrap().len(), 1);
+    assert_eq!(library.chapters(&novel()).unwrap().len(), 1);
+
+    let unknown = NovelKey::new("syosetu", "n404");
+    assert!(!library.set_trashed(&unknown, true).unwrap());
+}
+
+#[test]
+fn deleting_a_novel_for_good_leaves_nothing_of_it_on_any_device() {
+    let mut a = stocked();
+    let mut b = Library::open_in_memory().unwrap();
+    sync(&a, &mut b);
+    b.set_trashed(&novel(), true).unwrap();
+    b.purge_novel(&novel()).unwrap();
+    assert_gone(&b);
+
+    for op in b.ops_since(b.device(), 0).unwrap() {
+        a.apply_remote(&op).unwrap();
+    }
+    a.drop_dead_blobs().unwrap();
+    assert_gone(&a);
+
+    // The log keeps its sequence, without the content.
+    let ops = a.ops_since(a.device(), 0).unwrap();
+    assert_eq!(ops.len() as u64, a.last_local_seq());
+    assert!(ops.iter().all(|op| op.kind == OpKind::Erased));
+}
+
+#[test]
+fn a_deletion_counts_the_same_in_whichever_order_ops_arrive() {
+    let mut a = stocked();
+    let old = a.ops_since(a.device(), 0).unwrap();
+    let mut b = Library::open_in_memory().unwrap();
+    sync(&a, &mut b);
+    b.purge_novel(&novel()).unwrap();
+    // Added again after that, with a different chapter and one more vote.
+    b.set_novel_info(&novel(), Some("題"), None, None, None)
+        .unwrap();
+    b.add_source_chapter(&novel(), 2, "二", None, "続き")
+        .unwrap();
+    b.add_name_votes(&novel(), &[("名".into(), "Mei".into(), "given".into())])
+        .unwrap();
+    let new = b.ops_since(b.device(), 0).unwrap();
+
+    let check = |library: &Library| {
+        let numbers: Vec<u32> = library
+            .chapters(&novel())
+            .unwrap()
+            .iter()
+            .map(|chapter| chapter.number)
+            .collect();
+        assert_eq!(numbers, [2]);
+        assert_eq!(library.novels().unwrap()[0].translated_title, None);
+        assert_eq!(library.name_mapping(&novel()).unwrap()["名"].votes, 1);
+        assert!(library.was_purged(&novel()).unwrap());
+    };
+    check(&b);
+
+    // The deletion last, or first, with the old ops needing no texts then.
+    let mut last = Library::open_in_memory().unwrap();
+    last.put_blob("本文".as_bytes()).unwrap();
+    last.put_blob(&a.blob(old[2].kind.blobs()[0]).unwrap().unwrap())
+        .unwrap();
+    last.put_blob("続き".as_bytes()).unwrap();
+    for op in new.iter().rev().chain(&old) {
+        last.apply_remote(op).unwrap();
+    }
+    check(&last);
+    let mut first = Library::open_in_memory().unwrap();
+    first.put_blob("続き".as_bytes()).unwrap();
+    assert_eq!(first.blobs_needed(&new).unwrap(), []);
+    first.apply_remote(&new[0]).unwrap();
+    assert_eq!(first.blobs_needed(&old).unwrap(), []);
+    for op in old.iter().chain(&new[1..]) {
+        first.apply_remote(op).unwrap();
+    }
+    check(&first);
+
+    for op in &new {
+        for hash in op.kind.blobs() {
+            a.put_blob(&b.blob(hash).unwrap().unwrap()).unwrap();
+        }
+        a.apply_remote(op).unwrap();
+    }
+    check(&a);
+}
+
+#[test]
+fn a_job_still_running_elsewhere_does_not_bring_a_deleted_novel_back() {
+    let mut a = stocked();
+    let mut b = Library::open_in_memory().unwrap();
+    sync(&a, &mut b);
+    b.purge_novel(&novel()).unwrap();
+    for op in b.ops_since(b.device(), 0).unwrap() {
+        a.apply_remote(&op).unwrap();
+    }
+    // The job on `a` goes on with the next chapter; it named the novel when it started.
+    a.add_source_chapter(&novel(), 2, "二", None, "続き")
+        .unwrap();
+    assert!(a.novels().unwrap().is_empty());
+}
+
+#[test]
+fn a_text_another_novel_has_too_survives_a_deletion() {
+    let mut library = stocked();
+    let twin = NovelKey::new("kakuyomu", "1");
+    library
+        .add_source_chapter(&twin, 1, "一", None, "本文")
+        .unwrap();
+    library.purge_novel(&novel()).unwrap();
+    let chapter = library.source_chapter(&twin, 1).unwrap().unwrap();
+    assert_eq!(chapter.text, "本文");
+}

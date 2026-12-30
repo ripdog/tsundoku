@@ -171,6 +171,26 @@ pub mod qobject {
         #[cxx_name = "setCurrentChapter"]
         fn set_current_chapter(self: Pin<&mut Backend>, key: &QString, number: i32) -> QString;
 
+        /// The novels in the trash.
+        #[qinvokable]
+        fn trash(self: &Backend) -> QString;
+
+        /// Puts a novel in the trash.
+        #[qinvokable]
+        #[cxx_name = "trashNovel"]
+        fn trash_novel(self: Pin<&mut Backend>, key: &QString) -> QString;
+
+        /// Takes a novel out of the trash.
+        #[qinvokable]
+        #[cxx_name = "restoreNovel"]
+        fn restore_novel(self: Pin<&mut Backend>, key: &QString) -> QString;
+
+        /// Deletes a novel in the trash for good, on every device; with `delete_files`,
+        /// its text files on this device too.
+        #[qinvokable]
+        #[cxx_name = "purgeNovel"]
+        fn purge_novel(self: Pin<&mut Backend>, key: &QString, delete_files: bool) -> QString;
+
         /// Shows a different translation of a chapter from now on.
         #[qinvokable]
         #[cxx_name = "preferTranslation"]
@@ -589,6 +609,25 @@ impl qobject::Backend {
         respond(result)
     }
 
+    fn trash(&self) -> QString {
+        respond(running().and_then(|app| app.trash()))
+    }
+
+    fn trash_novel(self: Pin<&mut Self>, novel: &QString) -> QString {
+        let result = running().and_then(|app| app.trash_novel(&novel.to_string()));
+        self.changing(result)
+    }
+
+    fn restore_novel(self: Pin<&mut Self>, novel: &QString) -> QString {
+        let result = running().and_then(|app| app.restore_novel(&novel.to_string()));
+        self.changing(result)
+    }
+
+    fn purge_novel(self: Pin<&mut Self>, novel: &QString, delete_files: bool) -> QString {
+        let result = running().and_then(|app| app.purge_novel(&novel.to_string(), delete_files));
+        self.changing(result)
+    }
+
     fn mark_chapters(
         self: Pin<&mut Self>,
         novel: &QString,
@@ -599,14 +638,16 @@ impl qobject::Backend {
             let numbers: Vec<u32> = serde_json::from_str(&numbers.to_string())?;
             running()?.mark_chapters(&novel.to_string(), &numbers, read)
         })();
-        if result.is_ok() {
-            self.library_changed();
-        }
-        respond(result)
+        self.changing(result)
     }
 
     fn set_current_chapter(self: Pin<&mut Self>, novel: &QString, number: i32) -> QString {
         let result = (|| running()?.set_current_chapter(&novel.to_string(), chapter(number)?))();
+        self.changing(result)
+    }
+
+    /// The response to a call that changes the library, which the pages hear of.
+    fn changing<T: serde::Serialize>(self: Pin<&mut Self>, result: anyhow::Result<T>) -> QString {
         if result.is_ok() {
             self.library_changed();
         }

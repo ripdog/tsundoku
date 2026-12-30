@@ -48,8 +48,12 @@ Kirigami.ScrollablePage {
         if (response === lastResponse)
             return
         const value = applicationWindow().unwrap(response)
-        if (value === null)
+        if (value === null) {
+            // Deleted on another device, if it was here before.
+            if (detail !== null)
+                Qt.callLater(applicationWindow().leaveNovel, novelKey)
             return
+        }
         lastResponse = response
         // A new model would put the list back at the top.
         const offset = list.contentY - list.originY
@@ -190,6 +194,13 @@ Kirigami.ScrollablePage {
             enabled: page.novel !== null && !!page.novel.source_url
             displayHint: Kirigami.DisplayHint.AlwaysHide
             onTriggered: applicationWindow().copyText(page.novel.source_url, "Link")
+        },
+        Kirigami.Action {
+            text: "Move to Trash"
+            icon.name: "user-trash"
+            enabled: page.novel !== null
+            displayHint: Kirigami.DisplayHint.AlwaysHide
+            onTriggered: applicationWindow().trashNovel(page.novel)
         }
     ]
 

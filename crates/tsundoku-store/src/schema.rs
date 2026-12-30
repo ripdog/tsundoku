@@ -149,6 +149,24 @@ GROUP BY 1, 2;
 INSERT INTO meta (key, value)
 SELECT 'guess_read_chapters', '1' WHERE EXISTS (SELECT 1 FROM reading_positions);
 "#,
+    // The trash, and novels deleted for good. `dead_blobs` are texts of deleted novels,
+    // to drop once nothing else refers to them.
+    r#"
+CREATE TABLE trash (
+    novel   TEXT PRIMARY KEY,
+    trashed INTEGER NOT NULL,
+    hlc     TEXT    NOT NULL
+) WITHOUT ROWID;
+
+CREATE TABLE purges (
+    novel TEXT PRIMARY KEY,
+    hlc   TEXT NOT NULL
+) WITHOUT ROWID;
+
+CREATE TABLE dead_blobs (
+    hash TEXT PRIMARY KEY
+) WITHOUT ROWID;
+"#,
 ];
 
 /// Newest schema version this build understands.

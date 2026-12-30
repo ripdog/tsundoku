@@ -15,7 +15,9 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -145,6 +147,15 @@ fun CoroutineScope.act(
         } catch (error: BackendException) {
             snackbar.showSnackbar(error.message ?: "Failed")
         }
+    }
+}
+
+/** Moves a novel to the trash, with a way to take it back. */
+fun CoroutineScope.trash(snackbar: SnackbarHostState, backend: Backend, key: String) = act(snackbar) {
+    backend.perform { trashNovel(key) }
+    launch {
+        val result = snackbar.showSnackbar("Moved to the trash", "Undo", duration = SnackbarDuration.Long)
+        if (result == SnackbarResult.ActionPerformed) act(snackbar) { backend.perform { restoreNovel(key) } }
     }
 }
 

@@ -23,6 +23,7 @@ import androidx.compose.material.icons.outlined.Checklist
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.DoneAll
 import androidx.compose.material.icons.outlined.EditNote
@@ -95,6 +96,9 @@ fun LibraryScreen(backend: Backend, navigator: Navigator) {
             TopAppBar(
                 title = { Text("Library") },
                 actions = {
+                    IconButton(onClick = { navigator.push(Screen.Trash) }) {
+                        Icon(Icons.Outlined.Delete, contentDescription = "Trash")
+                    }
                     IconButton(onClick = { sorting = true }) {
                         Icon(Icons.AutoMirrored.Outlined.Sort, contentDescription = "Sort")
                     }
@@ -173,7 +177,14 @@ fun LibraryScreen(backend: Backend, navigator: Navigator) {
                                 )
                             },
                         )
-                        NovelMenu(novel, menuFor == novel.key, { menuFor = null }, navigator) { draft = it }
+                        NovelMenu(
+                            novel,
+                            menuFor == novel.key,
+                            { menuFor = null },
+                            navigator,
+                            onJob = { draft = it },
+                            onTrash = { scope.trash(snackbar, backend, novel.key) },
+                        )
                     }
                 }
             }
@@ -237,12 +248,14 @@ fun NovelScreen(backend: Backend, navigator: Navigator, key: String) {
                             IconButton(onClick = { draft = JobDraft(novel.sourceUrl, "Get New Chapters", novel.scoutLimit) }) {
                                 Icon(Icons.Outlined.CloudDownload, contentDescription = "Get new chapters")
                             }
-                            Box {
-                                IconButton(onClick = { overflow = true }) {
-                                    Icon(Icons.Outlined.MoreVert, contentDescription = "More actions")
-                                }
-                                DropdownMenu(expanded = overflow, onDismissRequest = { overflow = false }) {
-                                    val close = { overflow = false }
+                        }
+                        Box {
+                            IconButton(onClick = { overflow = true }) {
+                                Icon(Icons.Outlined.MoreVert, contentDescription = "More actions")
+                            }
+                            DropdownMenu(expanded = overflow, onDismissRequest = { overflow = false }) {
+                                val close = { overflow = false }
+                                if (novel.sourceUrl != null) {
                                     MenuEntry("Translate Again…", Icons.Outlined.Refresh, close) {
                                         draft = JobDraft(novel.sourceUrl, "Translate Again", novel.scoutLimit, retranslate = true)
                                     }
@@ -251,6 +264,12 @@ fun NovelScreen(backend: Backend, navigator: Navigator, key: String) {
                                     }
                                     MenuEntry("Copy Link", Icons.Outlined.ContentCopy, close) {
                                         context.copyLink(novel.sourceUrl)
+                                    }
+                                    HorizontalDivider()
+                                }
+                                MenuEntry("Move to Trash", Icons.Outlined.Delete, close) {
+                                    scope.act(snackbar, then = { navigator.back() }) {
+                                        backend.perform { trashNovel(key) }
                                     }
                                 }
                             }
@@ -440,6 +459,7 @@ private fun NovelMenu(
     onDismiss: () -> Unit,
     navigator: Navigator,
     onJob: (JobDraft) -> Unit,
+    onTrash: () -> Unit,
 ) {
     val context = LocalContext.current
     val uriHandler = LocalUriHandler.current
@@ -468,6 +488,8 @@ private fun NovelMenu(
         MenuEntry("Copy Link", Icons.Outlined.ContentCopy, onDismiss, enabled = url != null) {
             url?.let(context::copyLink)
         }
+        HorizontalDivider()
+        MenuEntry("Move to Trash", Icons.Outlined.Delete, onDismiss, action = onTrash)
     }
 }
 

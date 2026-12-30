@@ -103,6 +103,7 @@ impl Library {
         if meta(&library.connection, META_GUESS_READ)?.is_some() {
             library.guess_read_chapters()?;
         }
+        library.drop_dead_blobs()?;
         Ok(library)
     }
 
@@ -153,11 +154,49 @@ impl Library {
     /// Stores `data`, returning its hash. Storing the same data twice is a no-op.
     pub fn put_blob(&mut self, data: &[u8]) -> Result<BlobHash, StoreError> {
         let hash = BlobHash::of(data);
-        self.connection.execute(
+        let transaction = self.connection.transaction()?;
+        transaction.execute(
             "INSERT OR IGNORE INTO blobs (hash, data) VALUES (?1, ?2)",
             params![hash.as_str(), data],
         )?;
+        // It is wanted again, though the op that refers to it is still to come.
+        transaction.execute("DELETE FROM dead_blobs WHERE hash = ?1", [hash.as_str()])?;
+        transaction.commit()?;
         Ok(hash)
+    }
+
+    /// Deletes the texts of novels deleted for good, except those another novel or a
+    /// later op has too. Call it once all ops at hand are applied: until then, one of
+    /// them may refer to such a text again.
+    pub fn drop_dead_blobs(&mut self) -> Result<(), StoreError> {
+        let transaction = self.connection.transaction()?;
+        transaction.execute(
+            "DELETE FROM blobs WHERE hash IN (SELECT hash FROM dead_blobs)
+             AND hash NOT IN (SELECT content FROM source_revisions)
+             AND hash NOT IN (SELECT content FROM translations)
+             AND hash NOT IN (SELECT source FROM translations)",
+            [],
+        )?;
+        transaction.execute("DELETE FROM dead_blobs", [])?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// The blobs that must be stored before `ops` can be applied, and are not yet.
+    /// Ops about a novel since deleted for good need none.
+    pub fn blobs_needed(&self, ops: &[Op]) -> Result<Vec<BlobHash>, StoreError> {
+        let mut needed = BTreeSet::new();
+        for op in ops {
+            if is_purged(&self.connection, op)? {
+                continue;
+            }
+            for hash in op.kind.blobs() {
+                if !needed.contains(hash) && !self.has_blob(hash)? {
+                    needed.insert(hash.clone());
+                }
+            }
+        }
+        Ok(needed.into_iter().collect())
     }
 
     /// Reads a blob.
@@ -230,13 +269,26 @@ impl Library {
     ///
     /// Blobs the op refers to must be stored first.
     pub fn apply_remote(&mut self, op: &Op) -> Result<bool, StoreError> {
-        self.require_blobs(&op.kind)?;
+        let purged = is_purged(&self.connection, op)?;
+        if !purged {
+            self.require_blobs(&op.kind)?;
+        }
 
         let transaction = self.connection.transaction()?;
-        if !insert_op(&transaction, op)? {
-            return Ok(false);
+        if purged {
+            if !insert_op(&transaction, &erased(op))? {
+                return Ok(false);
+            }
+            // They may have been fetched before the novel was known to be gone.
+            for hash in op.kind.blobs() {
+                add_dead_blob(&transaction, hash)?;
+            }
+        } else {
+            if !insert_op(&transaction, op)? {
+                return Ok(false);
+            }
+            apply(&transaction, op)?;
         }
-        apply(&transaction, op)?;
 
         // Keep later local timestamps ahead of everything seen.
         let seen = Hlc {
@@ -552,9 +604,65 @@ impl Library {
         Ok(true)
     }
 
+    /// Puts a novel in the trash, or takes it out again. Returns whether that changed
+    /// anything; a novel the library doesn't have is left alone.
+    pub fn set_trashed(&mut self, novel: &NovelKey, trashed: bool) -> Result<bool, StoreError> {
+        if self.is_trashed(novel)? == trashed || self.novel(novel)?.is_none() {
+            return Ok(false);
+        }
+        self.record(OpKind::Trash {
+            novel: novel.clone(),
+            trashed,
+        })?;
+        Ok(true)
+    }
+
+    /// Deletes a novel for good, here and on every device this library syncs with:
+    /// its texts, translations, names and reading places. Only what is recorded from
+    /// now on can bring it back, as a new novel.
+    pub fn purge_novel(&mut self, novel: &NovelKey) -> Result<(), StoreError> {
+        self.record(OpKind::PurgeNovel {
+            novel: novel.clone(),
+        })?;
+        self.drop_dead_blobs()
+    }
+
     // ----- Reads -----
 
-    /// Looks up a novel.
+    /// Whether a novel is in the trash.
+    pub fn is_trashed(&self, novel: &NovelKey) -> Result<bool, StoreError> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT trashed FROM trash WHERE novel = ?1",
+                [novel.db_key()],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(false))
+    }
+
+    /// Whether a novel was ever deleted for good. It may have been added again since.
+    pub fn was_purged(&self, novel: &NovelKey) -> Result<bool, StoreError> {
+        Ok(purged_at(&self.connection, novel)?.is_some())
+    }
+
+    /// The novels in the trash and when each was put there (Unix ms), the latest first.
+    pub fn trashed_novels(&self) -> Result<Vec<(Novel, u64)>, StoreError> {
+        let mut statement = self.connection.prepare(
+            "SELECT n.site, n.source_id, n.title, n.translated_title, n.source_url, n.oneshot, t.hlc
+             FROM novels n JOIN trash t ON t.novel = n.novel
+             WHERE t.trashed ORDER BY t.hlc DESC",
+        )?;
+        let novels = statement
+            .query_map([], |row| {
+                Ok((novel_from_row(row)?, hlc_column(row, 6)?.wall_ms))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(novels)
+    }
+
+    /// Looks up a novel, in the trash or not.
     pub fn novel(&self, novel: &NovelKey) -> Result<Option<Novel>, StoreError> {
         Ok(self
             .connection
@@ -567,10 +675,12 @@ impl Library {
             .optional()?)
     }
 
-    /// All novels, ordered by English title (falling back to original title).
+    /// All novels not in the trash, ordered by English title (falling back to original
+    /// title).
     pub fn novels(&self) -> Result<Vec<Novel>, StoreError> {
         let mut statement = self.connection.prepare(
             "SELECT site, source_id, title, translated_title, source_url, oneshot FROM novels
+             WHERE novel NOT IN (SELECT novel FROM trash WHERE trashed)
              ORDER BY coalesce(translated_title, title, novel)",
         )?;
         let novels = statement
@@ -1018,7 +1128,7 @@ fn insert_op(transaction: &Transaction<'_>, op: &Op) -> Result<bool, StoreError>
     Ok(inserted == 1)
 }
 
-fn ensure_novel(transaction: &Transaction<'_>, novel: &NovelKey) -> Result<(), StoreError> {
+fn insert_novel(transaction: &Transaction<'_>, novel: &NovelKey) -> Result<(), StoreError> {
     transaction.execute(
         "INSERT OR IGNORE INTO novels (novel, site, source_id) VALUES (?1, ?2, ?3)",
         params![novel.db_key(), novel.site, novel.source_id],
@@ -1026,8 +1136,125 @@ fn ensure_novel(transaction: &Transaction<'_>, novel: &NovelKey) -> Result<(), S
     Ok(())
 }
 
+/// Adds the novel that a chapter or translation belongs to, unless it was deleted for
+/// good: then only a job starting for it again ([`OpKind::NovelInfo`]) brings it back,
+/// and not one that was still running on another device.
+fn ensure_novel(transaction: &Transaction<'_>, novel: &NovelKey) -> Result<(), StoreError> {
+    if purged_at(transaction, novel)?.is_none() {
+        insert_novel(transaction, novel)?;
+    }
+    Ok(())
+}
+
+/// Every table with rows about novels, each with the novel's key in `novel`.
+const NOVEL_TABLES: &[&str] = &[
+    "novels",
+    "source_revisions",
+    "translations",
+    "preferred_translations",
+    "name_votes",
+    "name_overrides",
+    "scout_coverage",
+    "scout_limits",
+    "reading_positions",
+    "chapter_positions",
+    "chapter_marks",
+    "trash",
+];
+
+/// When a novel was last deleted for good, if it ever was.
+fn purged_at(connection: &Connection, novel: &NovelKey) -> Result<Option<Hlc>, StoreError> {
+    connection
+        .query_row(
+            "SELECT hlc FROM purges WHERE novel = ?1",
+            [novel.db_key()],
+            |row| hlc_column(row, 0),
+        )
+        .optional()
+        .map_err(StoreError::from)
+}
+
+/// Whether the novel an op is about was deleted for good after the op was made.
+fn is_purged(connection: &Connection, op: &Op) -> Result<bool, StoreError> {
+    match op.kind.novel() {
+        Some(novel) => Ok(purged_at(connection, novel)?.is_some_and(|purged| op.hlc < purged)),
+        None => Ok(false),
+    }
+}
+
+/// The op as it stays in the log once its novel is gone. The log must have no gaps:
+/// the relay takes a device's ops in sequence.
+fn erased(op: &Op) -> Op {
+    Op {
+        kind: OpKind::Erased,
+        ..op.clone()
+    }
+}
+
+fn add_dead_blob(transaction: &Transaction<'_>, hash: &BlobHash) -> Result<(), StoreError> {
+    transaction.execute(
+        "INSERT OR IGNORE INTO dead_blobs (hash) VALUES (?1)",
+        [hash.as_str()],
+    )?;
+    Ok(())
+}
+
+/// Deletes a novel for good as of `purged`: what is left is what the ops made after
+/// that add up to, whichever order everything arrived in. The caller has made sure
+/// that no later deletion is known.
+fn purge(transaction: &Transaction<'_>, novel: &NovelKey, purged: &Hlc) -> Result<(), StoreError> {
+    let key = novel.db_key();
+    transaction.execute(
+        "INSERT INTO purges (novel, hlc) VALUES (?1, ?2)
+         ON CONFLICT (novel) DO UPDATE SET hlc = excluded.hlc",
+        params![key, purged.to_string()],
+    )?;
+    transaction.execute(
+        "INSERT OR IGNORE INTO dead_blobs (hash)
+         SELECT content FROM source_revisions WHERE novel = ?1
+         UNION SELECT content FROM translations WHERE novel = ?1
+         UNION SELECT source FROM translations WHERE novel = ?1",
+        [&key],
+    )?;
+    for table in NOVEL_TABLES {
+        // Table names come from the fixed list above, never from data.
+        transaction.execute(&format!("DELETE FROM {table} WHERE novel = ?1"), [&key])?;
+    }
+
+    let ops = {
+        let mut statement = transaction.prepare(
+            "SELECT body FROM ops
+             WHERE json_extract(body, '$.kind.novel.site') = ?1
+               AND json_extract(body, '$.kind.novel.source_id') = ?2",
+        )?;
+        statement
+            .query_map([&novel.site, &novel.source_id], |row| {
+                row.get::<_, String>(0)
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    for body in ops {
+        let op: Op = serde_json::from_str(&body)?;
+        if op.hlc < *purged {
+            transaction.execute(
+                "UPDATE ops SET body = ?1 WHERE device = ?2 AND seq = ?3",
+                params![
+                    serde_json::to_string(&erased(&op))?,
+                    op.device.as_str(),
+                    op.seq as i64
+                ],
+            )?;
+        } else if op.hlc > *purged {
+            // Name votes are sums without a time, so they are counted again.
+            apply(transaction, &op)?;
+        }
+    }
+    Ok(())
+}
+
 /// Applies an op's effect to the tables. Must be commutative and idempotent
-/// across ops (each op is applied at most once).
+/// across ops (each op is applied at most once). The caller leaves out ops that
+/// [`is_purged`] says count for nothing.
 fn apply(transaction: &Transaction<'_>, op: &Op) -> Result<(), StoreError> {
     let hlc = op.hlc.to_string();
     match &op.kind {
@@ -1038,7 +1265,7 @@ fn apply(transaction: &Transaction<'_>, op: &Op) -> Result<(), StoreError> {
             source_url,
             oneshot,
         } => {
-            ensure_novel(transaction, novel)?;
+            insert_novel(transaction, novel)?;
             let key = novel.db_key();
             for (column, value) in [
                 ("title", title.clone().map(rusqlite::types::Value::Text)),
@@ -1226,6 +1453,17 @@ fn apply(transaction: &Transaction<'_>, op: &Op) -> Result<(), StoreError> {
                 )?;
             }
         }
+        OpKind::Trash { novel, trashed } => {
+            transaction.execute(
+                "INSERT INTO trash (novel, trashed, hlc) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (novel) DO UPDATE
+                 SET trashed = excluded.trashed, hlc = excluded.hlc
+                 WHERE excluded.hlc > trash.hlc",
+                params![novel.db_key(), trashed, hlc],
+            )?;
+        }
+        OpKind::PurgeNovel { novel } => purge(transaction, novel, &op.hlc)?,
+        OpKind::Erased => {}
         OpKind::Setting { key, value } => {
             transaction.execute(
                 "INSERT INTO settings (key, value, hlc) VALUES (?1, ?2, ?3)
@@ -1256,7 +1494,9 @@ mod tests {
         library
             .connection
             .execute_batch(
-                "DROP TABLE chapter_positions; DROP TABLE chapter_marks; PRAGMA user_version = 3;",
+                "DROP TABLE chapter_positions; DROP TABLE chapter_marks;
+                 DROP TABLE trash; DROP TABLE purges; DROP TABLE dead_blobs;
+                 PRAGMA user_version = 3;",
             )
             .unwrap();
     }

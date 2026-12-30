@@ -7,10 +7,11 @@
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::path::Path;
 use tsundoku_core::config::TranslationMode;
-use tsundoku_core::job::ScoutLimit;
 use tsundoku_core::job::review::{ReviewFile, ReviewName};
 use tsundoku_core::job::status::JobStatus;
+use tsundoku_core::job::{ScoutLimit, labelled_story_folder};
 use tsundoku_core::llm::ProblemKind;
 use tsundoku_core::name_mapping::NamePart;
 use tsundoku_core::queue::{EntryState, QueueEntry};
@@ -179,6 +180,34 @@ pub fn novels(library: &Library, sort: LibrarySort) -> Result<Vec<NovelView>> {
     // `library.novels()` is already in title order; a stable sort keeps it for ties.
     novels.sort_by_key(|novel| std::cmp::Reverse(time(novel)));
     Ok(novels)
+}
+
+/// A novel in the trash.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TrashedNovel {
+    /// The novel.
+    #[serde(flatten)]
+    pub novel: NovelView,
+    /// When it was put there (ms since the Unix epoch).
+    pub trashed_ms: u64,
+    /// The folder on this device with its text files, which can be deleted with it.
+    pub folder: Option<String>,
+}
+
+/// The novels in the trash, the latest first. Stories' folders are in `output_dir`.
+pub fn trash(library: &Library, output_dir: &Path) -> Result<Vec<TrashedNovel>> {
+    library
+        .trashed_novels()?
+        .into_iter()
+        .map(|(novel, trashed_ms)| {
+            Ok(TrashedNovel {
+                folder: labelled_story_folder(output_dir, &novel.key)
+                    .map(|folder| folder.display().to_string()),
+                novel: novel_view(library, novel)?,
+                trashed_ms,
+            })
+        })
+        .collect()
 }
 
 /// How many novels the home page offers to continue.
@@ -460,6 +489,9 @@ pub fn next_to_translate(
     key: &NovelKey,
     number: u32,
 ) -> Result<Option<(String, u32)>> {
+    if library.is_trashed(key)? {
+        return Ok(None);
+    }
     let chapters = library.chapters(key)?;
     let reading_last_translated = chapters
         .iter()
@@ -1484,6 +1516,48 @@ mod tests {
         // Rereading an earlier chapter does not run ahead; the last one does.
         assert_eq!(next(&library, 1), None);
         assert_eq!(next(&library, 2), Some(("https://x".to_string(), 3)));
+        // Nothing more is wanted of a novel in the trash.
+        library.set_trashed(&key(), true).unwrap();
+        assert_eq!(next(&library, 2), None);
+    }
+
+    #[test]
+    fn the_trash_has_the_novels_put_there_and_the_library_the_others() {
+        let (mut library, ..) = library();
+        let output = tempfile::tempdir().unwrap();
+        assert_eq!(trash(&library, output.path()).unwrap(), []);
+        library
+            .set_reading_position(
+                &key(),
+                ReadingPosition {
+                    number: 1,
+                    paragraph: 0,
+                    fraction: 0.0,
+                },
+            )
+            .unwrap();
+        library.set_trashed(&key(), true).unwrap();
+        assert_eq!(novels(&library, LibrarySort::Title).unwrap(), []);
+        assert!(
+            home(&library, JobCounts::default())
+                .unwrap()
+                .recent
+                .is_empty()
+        );
+
+        let trashed = trash(&library, output.path()).unwrap();
+        assert_eq!(trashed.len(), 1);
+        assert_eq!(trashed[0].novel.key, key().to_string());
+        assert!(trashed[0].trashed_ms > 0);
+        assert_eq!(trashed[0].folder, None);
+        let folder = output
+            .path()
+            .join(format!("[{}: {}] Title", key().site, key().source_id));
+        std::fs::create_dir(&folder).unwrap();
+        assert_eq!(
+            trash(&library, output.path()).unwrap()[0].folder,
+            Some(folder.display().to_string())
+        );
     }
 
     #[test]

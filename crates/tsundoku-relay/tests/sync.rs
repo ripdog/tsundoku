@@ -380,6 +380,46 @@ async fn devices_refuse_an_impostor_relay() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_novel_deleted_for_good_leaves_every_device() {
+    let relay = start_relay().await;
+    let a = join(&relay.setup_code(), "laptop", MemorySettings::with(&[])).await;
+    a.library.blocking(write_chapter);
+    a.sync().await;
+    let (pairing, _) = setup::pairing_code(&a.vault).await.unwrap();
+    let b = join(&pairing, "phone", MemorySettings::with(&[])).await;
+    b.sync().await;
+
+    b.library.blocking(|library| {
+        library.set_trashed(&novel(), true).unwrap();
+    });
+    b.sync().await;
+    a.sync().await;
+    a.library
+        .blocking(|library| assert!(library.is_trashed(&novel()).unwrap()));
+
+    b.library
+        .blocking(|library| library.purge_novel(&novel()).unwrap());
+    b.sync().await;
+    a.sync().await;
+    let text = tsundoku_store::BlobHash::of(SECRET_TEXT.as_bytes());
+    for device in [&a, &b] {
+        device.library.blocking(|library| {
+            assert!(library.novel(&novel()).unwrap().is_none());
+            assert!(!library.has_blob(&text).unwrap());
+        });
+    }
+
+    // A device that joins afterwards never sees it, though the relay still has it.
+    let (pairing, _) = setup::pairing_code(&a.vault).await.unwrap();
+    let c = join(&pairing, "tablet", MemorySettings::with(&[])).await;
+    c.sync().await;
+    c.library.blocking(|library| {
+        assert!(library.novel(&novel()).unwrap().is_none());
+        assert!(!library.has_blob(&text).unwrap());
+    });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn background_syncers_deliver_changes_within_seconds() {
     let relay = start_relay().await;
     let a = join(&relay.setup_code(), "laptop", MemorySettings::with(&[])).await;

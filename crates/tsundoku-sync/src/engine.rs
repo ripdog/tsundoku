@@ -10,7 +10,7 @@ use crate::crypto::{BlobId, VaultKey, now_ms};
 use crate::keys::Vault;
 use crate::protocol::{BLOB_BUDGET, SealedBlob, SealedOp};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Notify, watch};
@@ -144,6 +144,8 @@ async fn pull(
         let after = cursor(library, CURSOR_PULLED).await?;
         let (sealed, _head) = connection.pull_ops(after, PULL_PAGE).await?;
         let Some(&(last, _)) = sealed.last() else {
+            // Nothing still to come refers to the texts of novels deleted for good.
+            library.call(|library| library.drop_dead_blobs()).await?;
             return Ok(());
         };
 
@@ -158,23 +160,10 @@ async fn pull(
         report.rejected += rejected;
 
         // Blobs first: an op can only be applied once its blobs are stored.
-        let wanted: Vec<BlobHash> = ops
-            .iter()
-            .flat_map(|op| op.kind.blobs())
-            .cloned()
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        let missing = library
+        let (ops, missing) = library
             .call(move |library| {
-                wanted
-                    .into_iter()
-                    .filter_map(|hash| match library.has_blob(&hash) {
-                        Ok(true) => None,
-                        Ok(false) => Some(Ok(hash)),
-                        Err(error) => Some(Err(error)),
-                    })
-                    .collect::<Result<Vec<_>, _>>()
+                let missing = library.blobs_needed(&ops)?;
+                Ok::<_, tsundoku_store::StoreError>((ops, missing))
             })
             .await?;
         report.blobs_received += fetch_blobs(connection, key, library, missing).await?;

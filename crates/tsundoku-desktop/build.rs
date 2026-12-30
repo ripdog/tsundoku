@@ -13,6 +13,7 @@ fn main() {
         "qml/DictionaryPopup.qml",
         "qml/NamesDialog.qml",
         "qml/NovelMenu.qml",
+        "qml/TrashPage.qml",
         "qml/JobsPage.qml",
         "qml/NameReviewPage.qml",
         "qml/AddJobDialog.qml",

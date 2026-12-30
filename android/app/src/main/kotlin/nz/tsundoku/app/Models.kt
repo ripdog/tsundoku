@@ -29,6 +29,20 @@ data class NovelView(
     val readingChapter: Int? get() = resumeChapter.takeIf { readMs != null }
 }
 
+/** A novel in the trash. */
+@Serializable
+data class TrashedNovel(
+    val key: String,
+    val title: String? = null,
+    @SerialName("translated_title") val translatedTitle: String? = null,
+    val chapters: Int,
+    @SerialName("trashed_ms") val trashedMs: Long,
+    /** The folder on this device with its text files. */
+    val folder: String? = null,
+) {
+    val displayTitle: String get() = translatedTitle ?: title ?: key
+}
+
 /** Library orders; [value] is what the backend takes. */
 enum class LibrarySort(val value: String, val label: String, val verb: String?) {
     Translated("translated", "Last translated", "translated"),

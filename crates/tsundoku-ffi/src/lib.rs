@@ -291,6 +291,27 @@ impl Tsundoku {
         self.changing(self.app.set_current_chapter(&key, number))
     }
 
+    /// The novels in the trash.
+    pub fn trash(&self) -> String {
+        respond(self.app.trash())
+    }
+
+    /// Puts a novel in the trash.
+    pub fn trash_novel(&self, key: String) -> String {
+        self.changing(self.app.trash_novel(&key))
+    }
+
+    /// Takes a novel out of the trash.
+    pub fn restore_novel(&self, key: String) -> String {
+        self.changing(self.app.restore_novel(&key))
+    }
+
+    /// Deletes a novel in the trash for good, on every device; with `delete_files`, its
+    /// text files on this device too.
+    pub fn purge_novel(&self, key: String, delete_files: bool) -> String {
+        self.changing(self.app.purge_novel(&key, delete_files))
+    }
+
     /// Shows a different translation of a chapter from now on.
     pub fn prefer_translation(&self, key: String, number: u32, translation: String) -> String {
         self.changing(self.app.prefer_translation(&key, number, &translation))

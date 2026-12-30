@@ -65,4 +65,10 @@ Controls.Menu {
         enabled: menu.hasSource
         onTriggered: applicationWindow().copyText(menu.novel.source_url, "Link")
     }
+    Controls.MenuSeparator {}
+    Controls.Action {
+        text: "Move to Trash"
+        icon.name: "user-trash"
+        onTriggered: applicationWindow().trashNovel(menu.novel)
+    }
 }

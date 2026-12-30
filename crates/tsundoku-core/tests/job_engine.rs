@@ -680,6 +680,37 @@ async fn story_folder_not_in_library_must_be_imported_first() {
     assert!(translator.received_requests().await.unwrap().is_empty());
 }
 
+#[tokio::test]
+async fn a_new_job_takes_a_novel_out_of_the_trash_and_starts_a_deleted_one_afresh() {
+    let root = tempfile::tempdir().unwrap();
+    let translator = translation_api().await;
+    let scraper = two_chapters();
+    let run = async || {
+        let config = config(root.path(), &translator, None);
+        let (handle, mut events) = start(root.path(), config, &scraper, spec_without_scout());
+        drain(&mut events).await;
+        handle.wait().await.unwrap();
+    };
+    run().await;
+    let downloaded = scraper.downloads.load(Ordering::SeqCst);
+
+    open_library(root.path())
+        .set_trashed(&novel_key(), true)
+        .unwrap();
+    run().await;
+    assert!(!open_library(root.path()).is_trashed(&novel_key()).unwrap());
+    assert_eq!(scraper.downloads.load(Ordering::SeqCst), downloaded);
+
+    // Its folder is still there, but there is nothing to import first.
+    open_library(root.path()).purge_novel(&novel_key()).unwrap();
+    assert!(story_dir(root.path()).exists());
+    run().await;
+    let library = open_library(root.path());
+    assert_eq!(library.chapters(&novel_key()).unwrap().len(), 2);
+    assert_eq!(library.novels().unwrap().len(), 1);
+    assert_eq!(scraper.downloads.load(Ordering::SeqCst), 2 * downloaded);
+}
+
 /// Runs a job without a name review; returns its events and the chapters scouted so far.
 async fn scouted_after(
     root: &Path,

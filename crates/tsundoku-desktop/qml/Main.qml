@@ -58,7 +58,7 @@ Kirigami.ApplicationWindow {
     readonly property bool started: Backend.startupError === "" && Backend.libraryMissing === ""
     onStartedChanged: if (started) showHome()
 
-    /// The drawer section on show: home, library, jobs, sync or settings.
+    /// The drawer section on show: home, library, jobs, trash, sync or settings.
     property string section: started ? "home" : ""
 
     /// Parses a backend response; shows its error and returns null on failure.
@@ -87,6 +87,12 @@ Kirigami.ApplicationWindow {
         section = "jobs"
         pageStack.clear()
         pageStack.push(jobsPage)
+    }
+
+    function showTrash() {
+        section = "trash"
+        pageStack.clear()
+        pageStack.push(trashPage)
     }
 
     function showSync() {
@@ -135,6 +141,32 @@ Kirigami.ApplicationWindow {
     function getNewChapters(url) {
         if (unwrap(Backend.enqueue(JSON.stringify({ url: url }))) !== null)
             showPassiveNotification("Added to the job queue")
+    }
+
+    /// Closes a novel's pages.
+    function leaveNovel(key) {
+        for (let index = 1; index < pageStack.depth; index++) {
+            if (pageStack.get(index).novelKey === key) {
+                // Pops the pages above this one.
+                pageStack.pop(pageStack.get(index - 1))
+                return
+            }
+        }
+    }
+
+    /// Puts a novel in the trash.
+    function trashNovel(novel) {
+        leaveNovel(novel.key)
+        const response = JSON.parse(Backend.trashNovel(novel.key))
+        if (response.ok)
+            showPassiveNotification("Moved to the trash", "long", "Undo", () => restoreNovel(novel))
+        else
+            showPassiveNotification(response.error, "long")
+    }
+
+    /// Takes a novel out of the trash.
+    function restoreNovel(novel) {
+        unwrap(Backend.restoreNovel(novel.key))
     }
 
     /// The reader closed a chapter, or went on to another one, having saved the place.
@@ -254,6 +286,13 @@ Kirigami.ApplicationWindow {
                 onTriggered: root.showJobs()
             },
             Kirigami.Action {
+                text: "Trash"
+                checkable: true
+                checked: root.section === "trash"
+                icon.name: "user-trash"
+                onTriggered: root.showTrash()
+            },
+            Kirigami.Action {
                 text: "Sync"
                 icon.name: "folder-sync"
                 checkable: true
@@ -304,6 +343,7 @@ Kirigami.ApplicationWindow {
     Component { id: readerPage; ReaderPage {} }
     Component { id: jobsPage; JobsPage {} }
     Component { id: nameReviewPage; NameReviewPage {} }
+    Component { id: trashPage; TrashPage {} }
     Component { id: settingsPage; SettingsPage {} }
     Component { id: syncPage; SyncPage {} }
 
@@ -373,6 +413,8 @@ Kirigami.ApplicationWindow {
             showSettings()
             if (page === "prompts")
                 Qt.callLater(() => pageStack.currentItem.showPrompts())
+        } else if (page === "trash") {
+            showTrash()
         } else if (page === "sync") {
             showSync()
         } else if (page === "review") {

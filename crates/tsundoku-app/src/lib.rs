@@ -10,14 +10,14 @@ pub mod dictionary;
 pub mod sync;
 pub mod views;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::PathBuf;
 use tsundoku_core::config::{Config, PromptsConfig, TranslationMode};
 use tsundoku_core::import::{self, ImportEvent};
-use tsundoku_core::job::JobSpec;
+use tsundoku_core::job::{JobSpec, labelled_story_folder};
 use tsundoku_core::library_file::{self, Opening};
 use tsundoku_core::progress::Reporter;
 use tsundoku_core::queue::{FinishMark, JobQueue, QueueEntry, QueueEvent, QueueId, QueueSetup};
@@ -337,6 +337,66 @@ impl App {
     pub fn set_current_chapter(&self, key: &str, number: u32) -> Result<()> {
         let key = views::parse_key(key)?;
         self.library(|library| views::set_current_chapter(library, &key, number))
+    }
+
+    /// The novels in the trash.
+    pub fn trash(&self) -> Result<Vec<views::TrashedNovel>> {
+        let output_dir = Config::load()?.output_dir();
+        self.library(|library| views::trash(library, &output_dir))
+    }
+
+    /// Puts a novel in the trash, where nothing is lost yet, and cancels its jobs.
+    pub fn trash_novel(&self, key: &str) -> Result<()> {
+        let key = views::parse_key(key)?;
+        self.library(|library| library.set_trashed(&key, true))?;
+        self.cancel_jobs_for(&key)?;
+        Ok(())
+    }
+
+    /// Takes a novel out of the trash.
+    pub fn restore_novel(&self, key: &str) -> Result<()> {
+        let key = views::parse_key(key)?;
+        self.library(|library| library.set_trashed(&key, false))?;
+        Ok(())
+    }
+
+    /// Deletes a novel in the trash for good, on every device this library syncs with.
+    /// With `delete_files`, its folder of text files on this device goes too.
+    pub fn purge_novel(&self, key: &str, delete_files: bool) -> Result<()> {
+        let key = views::parse_key(key)?;
+        if !self.library(|library| library.is_trashed(&key))? {
+            bail!("Only a novel in the trash can be deleted permanently");
+        }
+        if self.cancel_jobs_for(&key)? {
+            bail!("A job for this novel is still stopping. Try again in a moment.");
+        }
+        // The files first: should that fail, the novel is still there to try again with.
+        if delete_files
+            && let Some(folder) = labelled_story_folder(&Config::load()?.output_dir(), &key)
+        {
+            std::fs::remove_dir_all(&folder)
+                .with_context(|| format!("Failed to delete {}", folder.display()))?;
+        }
+        self.library(|library| library.purge_novel(&key))?;
+        Ok(())
+    }
+
+    /// Cancels a novel's jobs. Returns whether one is still running: it stops soon.
+    fn cancel_jobs_for(&self, key: &NovelKey) -> Result<bool> {
+        let novel = self.library(|library| library.novel(key))?;
+        let Some(url) = novel.and_then(|novel| novel.source_url) else {
+            return Ok(false);
+        };
+        for entry in self.queue.entries() {
+            if entry.is_for(&url) && !entry.state.is_finished() {
+                self.queue.cancel(entry.id);
+            }
+        }
+        Ok(self
+            .queue
+            .entries()
+            .iter()
+            .any(|entry| entry.is_for(&url) && entry.state.is_active()))
     }
 
     /// Shows a different translation of a chapter from now on.

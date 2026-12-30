@@ -36,6 +36,7 @@ pub mod status;
 
 pub use error::JobError;
 pub use events::{JobEvent, JobPhase, ScoutSkipReason};
+pub use output::labelled_story_folder;
 
 use crate::config::{Config, TranslationMode};
 use crate::llm::Session;

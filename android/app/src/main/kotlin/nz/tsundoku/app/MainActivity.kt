@@ -56,6 +56,7 @@ sealed interface Screen {
     data class Reader(val key: String, val number: Int, val original: Boolean = false) : Screen
     data class Names(val key: String) : Screen
     data class Review(val jobId: Long) : Screen
+    data object Trash : Screen
     data class Login(val site: LoginSite) : Screen
 }
 
@@ -194,6 +195,7 @@ private fun ScreenBody(backend: Backend, navigator: Navigator, screen: Screen) {
         is Screen.Reader -> ReaderScreen(backend, navigator, screen.key, screen.number, screen.original)
         is Screen.Names -> NamesScreen(backend, navigator, screen.key)
         is Screen.Review -> ReviewScreen(backend, navigator, screen.jobId)
+        Screen.Trash -> TrashScreen(backend, navigator)
         is Screen.Login -> LoginScreen(backend, navigator, screen.site)
     }
 }

@@ -3,6 +3,7 @@
 use regex::Regex;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
+use tsundoku_store::NovelKey;
 
 /// Longest file or folder name most filesystems accept, in bytes.
 pub(crate) const MAX_FILENAME_COMPONENT_BYTES: usize = 255;
@@ -76,6 +77,23 @@ pub(crate) async fn find_story_folder(
         }
     }
     None
+}
+
+/// The folder with the text files of `novel` in `output_dir`, to delete along with it.
+///
+/// Only a folder labelled with the novel's site and id counts, as nothing else is surely
+/// this novel's: older names lack the site. Nor does a link to a folder elsewhere.
+pub fn labelled_story_folder(output_dir: &Path, novel: &NovelKey) -> Option<PathBuf> {
+    let label = format!("[{}: {}]", novel.site, novel.source_id);
+    std::fs::read_dir(output_dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .find(|entry| {
+            entry.file_name().to_string_lossy().starts_with(&label)
+                // Doesn't follow links.
+                && entry.file_type().is_ok_and(|kind| kind.is_dir())
+        })
+        .map(|entry| entry.path())
 }
 
 /// Builds a new story folder name from a translated title.
@@ -240,6 +258,29 @@ mod tests {
         let name = new_folder_name("syosetu", "n1234ab", &"長".repeat(200));
         assert!(name.starts_with("[syosetu: n1234ab] "));
         assert!(name.len() <= MAX_FILENAME_COMPONENT_BYTES);
+    }
+
+    #[test]
+    fn only_a_folder_labelled_with_site_and_id_is_the_novels_to_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let find = |id: &str| labelled_story_folder(dir.path(), &NovelKey::new("syosetu", id));
+        for name in ["[n1] Old", "[pixiv: n1] Other", "[syosetu: n12] Longer"] {
+            std::fs::create_dir(dir.path().join(name)).unwrap();
+        }
+        std::fs::write(dir.path().join("[syosetu: n1] notes.txt"), "").unwrap();
+        assert_eq!(find("n1"), None);
+        #[cfg(unix)]
+        {
+            let elsewhere = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(elsewhere.path(), dir.path().join("[syosetu: n1] Link"))
+                .unwrap();
+            assert_eq!(find("n1"), None);
+        }
+        assert_eq!(find("n12"), Some(dir.path().join("[syosetu: n12] Longer")));
+        assert_eq!(
+            labelled_story_folder(&dir.path().join("missing"), &NovelKey::new("syosetu", "n1")),
+            None
+        );
     }
 
     #[test]

@@ -22,6 +22,7 @@ A Japanese and Korean web novel downloader and translator supporting Syosetu, Ka
   place, with scrolling keys and middle-click autoscroll; a job queue with in-app name review; and settings
 - A reading place for every chapter: read chapters are greyed out, ones left partway show how
   far you got, and "Continue Reading" opens the next one to read
+- A trash for novels you are done with, from which they can be restored or deleted for good
 - Offline Japanese dictionary in the desktop reader: point at a word in original text to see
   what it means, however it is inflected
 - Android app (Android 13+, phone and tablet) with the same library, reader, jobs, name
@@ -192,6 +193,19 @@ how much of it you have read. "Continue Reading" opens the first unread chapter 
 you read last on, at your place in it. Right-click a chapter (or press and hold it on Android)
 to mark it as read or unread, or to select several: on the desktop, Ctrl+click and Shift+click
 select too. Read chapters and places sync between devices.
+
+#### Trash
+
+Both apps can move a novel to the trash, from its menu in the library or on its page. That
+takes it out of the library on every synced device and cancels its jobs, but deletes nothing:
+restore it from the trash (in the desktop app's sidebar, or the bin at the top of Android's library), or run a
+new job for it, and it is back as it was.
+
+Delete Permanently in the trash removes a novel's chapters, translations, names and reading
+places from the library, on every synced device. Its folder of text files stays unless you
+tick the box to delete it too, and then only on that device. A folder left behind is added
+again if you run `tsundoku import`. The library file doesn't shrink: the space is used again
+for the next novels.
 
 #### Reading in the Desktop App
 
@@ -377,6 +391,12 @@ Sync keys are kept in the system keyring (Secret Service or KWallet). Without a 
 they go in `sync-secrets.cbor` in the config folder, readable only by you. Set
 `TSUNDOKU_KEYRING=0` to always use the file. On Android they are sealed with a key in the
 Android Keystore.
+
+A novel deleted from the trash is deleted from every device as it syncs. The relay can't tell
+what its data is about, so it keeps the encrypted copy.
+
+After an update, update the other devices too: one with an older version stops syncing when it
+meets something it doesn't know, and goes on once it is updated.
 
 If every device is lost, make a new setup code on the relay and join with it: Tsundoku
 asks for the recovery passphrase and restores the vault.
@@ -644,7 +664,7 @@ cargo run -p tsundoku-desktop
 (with `QT_QPA_PLATFORM=offscreen` it needs no display). `TSUNDOKU_SNAPSHOT_PAGE` picks
 what to show: `library`, `novel`, `reader`, `original`, `names`, `jobs`, `finished-jobs`, `working` (a job partway
 through a chapter), `review`, `add`, `settings`, `prompts` (settings, scrolled to them),
-`sync`, or the menus `library-menu` and `chapter-menu`. Qt sends its messages (QML errors
+`trash`, `sync`, or the menus `library-menu` and `chapter-menu`. Qt sends its messages (QML errors
 included) to the journal unless `QT_FORCE_STDERR_LOGGING=1` is set.
 
 The app icon is drawn by `packaging/icon/draw.py`: edit it, then run

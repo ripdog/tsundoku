@@ -153,11 +153,16 @@ impl Runner {
         // or every chapter would be downloaded and translated again.
         let key = NovelKey::new(scraper.id(), novel.novel_id.as_str());
         let output_dir = output::expand_path(&config.paths.output_directory);
+        // One deleted from the library starts afresh, whatever was left in its folder.
         let known = {
             let key = key.clone();
-            library.call(move |library| library.novel(&key)).await?
+            library
+                .call(move |library| {
+                    Ok::<_, StoreError>(library.novel(&key)?.is_some() || library.was_purged(&key)?)
+                })
+                .await?
         };
-        if known.is_none()
+        if !known
             && let Some(folder) =
                 output::find_story_folder(&output_dir, scraper.id(), &novel.novel_id).await
         {
@@ -170,6 +175,8 @@ impl Runner {
             let oneshot = chapter_list.is_oneshot();
             library
                 .call(move |library| {
+                    // Asking for more of a novel in the trash takes it out.
+                    library.set_trashed(&key, false)?;
                     library.set_novel_info(&key, Some(&title), None, Some(&url), Some(oneshot))
                 })
                 .await?;
