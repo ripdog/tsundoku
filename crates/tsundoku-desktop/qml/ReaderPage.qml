@@ -264,8 +264,12 @@ Kirigami.ScrollablePage {
         if (view === null || rows.length === 0)
             return
         if (atEnd()) {
-            if (!finished)
-                applicationWindow().unwrap(Backend.finishChapter(novelKey, number))
+            if (!finished) {
+                // First, as the window may be gone when the app quits.
+                const response = Backend.finishChapter(novelKey, number)
+                if (typeof applicationWindow === "function")
+                    applicationWindow().unwrap(response)
+            }
             finished = true
             return
         }
@@ -300,7 +304,8 @@ Kirigami.ScrollablePage {
     Component.onCompleted: load(number, "")
     Component.onDestruction: {
         savePosition()
-        applicationWindow().chapterLeft(novelKey)
+        if (typeof applicationWindow === "function")
+            applicationWindow().chapterLeft(novelKey)
     }
 
     Timer {
