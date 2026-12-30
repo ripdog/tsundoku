@@ -26,6 +26,8 @@ Kirigami.ApplicationWindow {
         // Also "width", "height" and "maximized"; see saveWindowSize().
         property bool chapterListHidden: false
         property bool navigationCollapsed: false
+        /// How much of the pages' width the second pane takes.
+        property real secondPaneShare: 0.5
     }
 
     /// Remembers the window's size, or that it is maximized. The size it had before
@@ -145,9 +147,13 @@ Kirigami.ApplicationWindow {
             return
         if (home.recent.length === 0)
             showPassiveNotification("There is nothing to read yet")
-        else if (reader !== null && reader.novelKey === home.recent[0].key)
+        else if (reader !== null && reader.novelKey === home.recent[0].key) {
             pageStack.currentIndex = pageStack.depth - 1
-        else
+            if (secondPane.depth > 0 && secondPaneFrame.covering)
+                closeSecondPane()
+            else
+                reader.takeFocus()
+        } else
             continueReading(home.recent[0])
     }
 
@@ -190,8 +196,106 @@ Kirigami.ApplicationWindow {
             showPassiveNotification("Added to the job queue")
     }
 
+    /// Opens a chapter in the second pane, beside whatever is open.
+    function openBeside(key, number) {
+        secondPane.clear()
+        secondPane.push(readerPage, { novelKey: key, number: number, companion: true })
+    }
+
+    function closeSecondPane() {
+        // Later, as this comes from the page that goes.
+        Qt.callLater(() => {
+            secondPane.clear()
+            if (reader !== null)
+                reader.takeFocus()
+            else if (pageStack.currentItem !== null)
+                pageStack.currentItem.forceActiveFocus()
+        })
+    }
+
+    // What was just opened would be behind a pane that covers it.
+    Connections {
+        target: root.pageStack
+        function onCurrentItemChanged() {
+            if (secondPane.depth > 0 && secondPaneFrame.covering)
+                root.closeSecondPane()
+        }
+    }
+
+    /// Whether the keys go to the second pane.
+    readonly property bool secondPaneFocused: {
+        for (let item = activeFocusItem; item !== null; item = item.parent) {
+            if (item === secondPane)
+                return true
+        }
+        return false
+    }
+
+    Item {
+        id: secondPaneFrame
+        parent: root.pageStack.parent
+        z: 1
+        anchors {
+            top: parent.top
+            bottom: parent.bottom
+            right: parent.right
+        }
+        visible: secondPane.depth > 0
+
+        readonly property real available: parent.width
+        /// The least width for a pane.
+        readonly property real least: Kirigami.Units.gridUnit * 16
+        /// Without room for two panes, this one covers the other until it is closed.
+        readonly property bool covering: available < least * 2
+        width: covering ? available
+            : Math.max(least, Math.min(available - least,
+                                       Math.round(available * windowState.secondPaneShare)))
+
+        Kirigami.PageRow {
+            id: secondPane
+            anchors.fill: parent
+            anchors.leftMargin: secondPaneFrame.covering ? 0 : paneEdge.width
+            defaultColumnWidth: width
+            globalToolBar.style: Kirigami.ApplicationHeaderStyle.ToolBar
+            globalToolBar.showNavigationButtons: Kirigami.ApplicationHeaderStyle.NoNavigationButtons
+        }
+        Kirigami.Separator {
+            id: paneEdge
+            visible: !secondPaneFrame.covering
+            anchors {
+                top: parent.top
+                bottom: parent.bottom
+                left: parent.left
+            }
+        }
+        // Drag the edge to share out the width; double-click for equal parts.
+        MouseArea {
+            visible: !secondPaneFrame.covering
+            anchors {
+                top: parent.top
+                bottom: parent.bottom
+                horizontalCenter: paneEdge.horizontalCenter
+            }
+            width: Kirigami.Units.largeSpacing
+            cursorShape: Qt.SplitHCursor
+            preventStealing: true
+            onPositionChanged: mouse => {
+                const frame = secondPaneFrame
+                const x = mapToItem(frame.parent, mouse.x, 0).x
+                const width = Math.max(frame.least, Math.min(frame.available - frame.least,
+                                                             frame.available - x))
+                windowState.secondPaneShare = width / frame.available
+            }
+            onDoubleClicked: windowState.secondPaneShare = 0.5
+        }
+    }
+    pageStack.anchors.rightMargin: secondPaneFrame.visible && !secondPaneFrame.covering
+        ? secondPaneFrame.width : 0
+
     /// Closes a novel's pages.
     function leaveNovel(key) {
+        if (secondPane.currentItem !== null && secondPane.currentItem.novelKey === key)
+            closeSecondPane()
         for (let index = 1; index < pageStack.depth; index++) {
             if (pageStack.get(index).novelKey === key) {
                 // Pops the pages above this one.
@@ -573,6 +677,11 @@ Kirigami.ApplicationWindow {
                 Qt.callLater(() => pageStack.currentItem.showNames())
             else if (page === "chapter-menu")
                 Qt.callLater(() => pageStack.currentItem.showChapterMenu(1))
+        } else if (page === "second-pane" && novels.length > 0) {
+            const many = novels.find(novel => novel.chapters > 1) || novels[0]
+            openNovel(many.key)
+            openReader(many.key, many.resume_chapter)
+            openBeside(many.key, 1)
         } else if ((page === "reader" || page === "original") && novels.length > 0) {
             openNovel(novels[0].key)
             openReader(novels[0].key, 1)

@@ -13,6 +13,11 @@ Kirigami.ScrollablePage {
 
     required property string novelKey
     required property int number
+    /// Open in the second pane, to look something up in: this leaves alone which chapters
+    /// are read, and where reading goes on.
+    property bool companion: false
+    /// Whether the keys are for this pane.
+    readonly property bool hasKeys: applicationWindow().secondPaneFocused === companion
     /// The translation shown; empty for the current one.
     property string translationId: ""
     /// Showing the original instead of the translation.
@@ -39,7 +44,8 @@ Kirigami.ScrollablePage {
         }
     })
 
-    title: view ? view.novel_title : ""
+    title: view === null ? ""
+        : companion ? number + ". " + (view.translated_title || view.title) : view.novel_title
     titleDelegate: RowLayout {
         Layout.fillWidth: true
         Layout.minimumWidth: 0
@@ -48,6 +54,7 @@ Kirigami.ScrollablePage {
 
         Controls.ToolButton {
             readonly property bool shown: applicationWindow().pageStack.wideMode
+            visible: !page.companion
             icon.name: "view-table-of-contents-ltr"
             text: (shown ? "Hide " : "Show ") + applicationWindow().readerSideName
             display: Controls.AbstractButton.IconOnly
@@ -108,6 +115,11 @@ Kirigami.ScrollablePage {
                + escapeHtml(text) + "</p>"
     }
 
+    /// Lets the keys scroll this chapter.
+    function takeFocus() {
+        list.forceActiveFocus()
+    }
+
     /// Loads a chapter. Resumes where it was left, if it was left partway.
     function load(chapter, translation) {
         dictionaryPopup.hide()
@@ -120,12 +132,14 @@ Kirigami.ScrollablePage {
         view = value
         translationId = value.translation_id || ""
         coming = value.coming
-        if (value.resume_row !== null)
+        if (value.resume_row !== null && !companion)
             scrollSoon(value.resume_row, value.resume_fraction)
         else
             scrollSoon(0, 0)
         // So the scrolling keys work at once, whatever was clicked to get here.
-        list.forceActiveFocus()
+        takeFocus()
+        if (companion)
+            return
         // Reading the last translated chapter may start translating the next.
         applicationWindow().unwrap(Backend.chapterOpened(novelKey, chapter))
     }
@@ -152,7 +166,8 @@ Kirigami.ScrollablePage {
             return
         savePosition()
         load(chapter, "")
-        applicationWindow().chapterLeft(novelKey)
+        if (!companion)
+            applicationWindow().chapterLeft(novelKey)
     }
 
     /// Whether the end of the chapter's text is in view.
@@ -261,7 +276,7 @@ Kirigami.ScrollablePage {
     }
 
     function savePosition() {
-        if (view === null || rows.length === 0)
+        if (companion || view === null || rows.length === 0)
             return
         if (atEnd()) {
             if (!finished) {
@@ -304,7 +319,7 @@ Kirigami.ScrollablePage {
     Component.onCompleted: load(number, "")
     Component.onDestruction: {
         savePosition()
-        if (typeof applicationWindow === "function")
+        if (!companion && typeof applicationWindow === "function")
             applicationWindow().chapterLeft(novelKey)
     }
 
@@ -332,7 +347,7 @@ Kirigami.ScrollablePage {
             text: "Previous"
             icon.name: "go-previous"
             enabled: page.view !== null && page.view.previous !== null
-            shortcut: "Ctrl+PgUp"
+            shortcut: page.hasKeys ? "Ctrl+PgUp" : ""
             displayHint: Kirigami.DisplayHint.IconOnly
             onTriggered: page.goTo(page.view.previous)
         },
@@ -342,7 +357,7 @@ Kirigami.ScrollablePage {
             checkable: true
             checked: page.showingOriginal
             enabled: page.hasTranslation
-            shortcut: "O"
+            shortcut: page.hasKeys ? "O" : ""
             tooltip: "Switch languages at the same place (O)"
             onTriggered: {
                 // Keep the check state driven by the binding, not the click.
@@ -354,7 +369,7 @@ Kirigami.ScrollablePage {
             text: "Next"
             icon.name: "go-next"
             enabled: page.view !== null && page.view.next !== null
-            shortcut: "Ctrl+PgDown"
+            shortcut: page.hasKeys ? "Ctrl+PgDown" : ""
             displayHint: Kirigami.DisplayHint.IconOnly
             onTriggered: page.goTo(page.view.next)
         },
@@ -383,6 +398,13 @@ Kirigami.ScrollablePage {
             enabled: page.hasTranslation && page.view !== null && !!page.view.novel_url
             displayHint: Kirigami.DisplayHint.AlwaysHide
             onTriggered: page.enqueueChapter(true)
+        },
+        Kirigami.Action {
+            text: "Close Second Pane"
+            icon.name: "window-close-symbolic"
+            visible: page.companion
+            displayHint: Kirigami.DisplayHint.IconOnly | Kirigami.DisplayHint.KeepVisible
+            onTriggered: applicationWindow().closeSecondPane()
         }
     ]
 
@@ -446,6 +468,11 @@ Kirigami.ScrollablePage {
         LineWheelHandler {
             flickable: list
             lineHeight: page.textLineHeight
+        }
+
+        // With another pane open, a click beside the text says which one the keys are for.
+        TapHandler {
+            onTapped: if (!page.hasKeys) page.takeFocus()
         }
 
         AutoScroller {

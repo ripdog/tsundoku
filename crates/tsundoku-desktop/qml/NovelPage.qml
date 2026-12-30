@@ -266,6 +266,11 @@ Kirigami.ScrollablePage {
             onTriggered: applicationWindow().openReader(page.novelKey, chapterMenu.chapter.number, true)
         }
         Controls.Action {
+            text: "Open in Second Pane"
+            icon.name: "view-split-left-right"
+            onTriggered: applicationWindow().openBeside(page.novelKey, chapterMenu.chapter.number)
+        }
+        Controls.Action {
             text: "Set as Current Chapter"
             icon.name: "bookmark-new"
             enabled: chapterMenu.chapter !== null

@@ -20,7 +20,8 @@ A Japanese and Korean web novel downloader and translator supporting Syosetu, Ka
   click from where you left off; a library sorted by last translated, date added, last
   read or title; a reader that flips between the translation and the original at the same
   place, with scrolling keys and middle-click autoscroll; a job queue with in-app name review,
-  its progress in sight on every page; and settings
+  its progress in sight on every page; a second pane to keep a character list beside the
+  chapter you are reading; and settings
 - A reading place for every chapter: read chapters are greyed out, ones left partway show how
   far you got, and "Continue Reading" opens the next one to read
 - A trash for novels you are done with, from which they can be restored or deleted for good
@@ -220,6 +221,12 @@ Continue Reading opens the chapter you were in, with the story's chapter list be
 For more room, hide the chapter list with the button by the reader's title or F9, and
 shrink the navigation sidebar to icons with Close Sidebar or Shift+F9. The app remembers
 both, and the size of its window.
+
+To keep a character list or an earlier chapter in view, right-click it in the chapter list and
+choose Open in Second Pane. It opens on the right and stays there as you read on and move
+around the app, until you close it. Drag its edge to change its width. In a window too
+narrow for two panes it covers the other until you close it or go elsewhere. Looking things up there
+doesn't mark chapters as read or move your place. Keys go to the pane you clicked last.
 
 #### Dictionary
 
@@ -667,7 +674,7 @@ cargo run -p tsundoku-desktop
 
 `TSUNDOKU_SNAPSHOT=page.png` makes the desktop app save an image of its window and quit
 (with `QT_QPA_PLATFORM=offscreen` it needs no display). `TSUNDOKU_SNAPSHOT_PAGE` picks
-what to show: `library`, `novel`, `reader`, `original`, `names`, `jobs`, `finished-jobs`, `working` (a job partway
+what to show: `library`, `novel`, `reader`, `original`, `second-pane`, `names`, `jobs`, `finished-jobs`, `working` (a job partway
 through a chapter), `review`, `add`, `settings`, `prompts` (settings, scrolled to them),
 `trash`, `sync`, or the menus `menu`, `library-menu` and `chapter-menu`. Qt sends its messages (QML errors
 included) to the journal unless `QT_FORCE_STDERR_LOGGING=1` is set.
