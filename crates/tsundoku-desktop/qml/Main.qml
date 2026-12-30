@@ -337,6 +337,11 @@ Kirigami.ApplicationWindow {
         addJobDialog.open(url || "", !!retranslate, from || 0, to || 0, scoutLimit || 0)
     }
 
+    // Exclusive, so that a click on the section on show doesn't uncheck it.
+    Controls.ActionGroup {
+        id: sections
+    }
+
     globalDrawer: Kirigami.GlobalDrawer {
         id: globalDrawer
         isMenu: false
@@ -386,6 +391,7 @@ Kirigami.ApplicationWindow {
             Kirigami.Action {
                 text: "Home"
                 checkable: true
+                Controls.ActionGroup.group: sections
                 checked: root.section === "home"
                 icon.name: "go-home"
                 onTriggered: root.showHome()
@@ -393,6 +399,7 @@ Kirigami.ApplicationWindow {
             Kirigami.Action {
                 text: "Library"
                 checkable: true
+                Controls.ActionGroup.group: sections
                 checked: root.section === "library"
                 icon.name: "bookmarks"
                 onTriggered: root.showLibrary()
@@ -400,6 +407,7 @@ Kirigami.ApplicationWindow {
             Kirigami.Action {
                 text: "Jobs"
                 checkable: true
+                Controls.ActionGroup.group: sections
                 checked: root.section === "jobs"
                 icon.name: "view-task"
                 onTriggered: root.showJobs()
@@ -407,6 +415,7 @@ Kirigami.ApplicationWindow {
             Kirigami.Action {
                 text: "Trash"
                 checkable: true
+                Controls.ActionGroup.group: sections
                 checked: root.section === "trash"
                 icon.name: "user-trash"
                 onTriggered: root.showTrash()
@@ -415,12 +424,14 @@ Kirigami.ApplicationWindow {
                 text: "Sync"
                 icon.name: "folder-sync"
                 checkable: true
+                Controls.ActionGroup.group: sections
                 checked: root.section === "sync"
                 onTriggered: root.showSync()
             },
             Kirigami.Action {
                 text: "Settings"
                 checkable: true
+                Controls.ActionGroup.group: sections
                 checked: root.section === "settings"
                 icon.name: "settings-configure"
                 onTriggered: root.showSettings()
