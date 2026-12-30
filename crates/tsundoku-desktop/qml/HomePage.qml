@@ -60,7 +60,6 @@ Kirigami.ScrollablePage {
             text: "Continue Reading"
             icon.name: "media-playback-start"
             visible: page.recent.length > 0
-            shortcut: "Ctrl+R"
             tooltip: page.recent.length > 0
                 ? page.novelTitle(page.recent[0]) + ", chapter " + page.recent[0].resume_chapter + " (Ctrl+R)"
                 : ""

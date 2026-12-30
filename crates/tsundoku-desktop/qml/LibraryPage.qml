@@ -12,7 +12,6 @@ Kirigami.ScrollablePage {
 
     property var novels: []
     property string filter: ""
-    property bool importing: false
 
     readonly property var shown: novels.filter(novel => {
         if (filter === "")
@@ -71,7 +70,6 @@ Kirigami.ScrollablePage {
             text: "Continue Reading"
             icon.name: "media-playback-start"
             visible: page.lastRead !== null
-            shortcut: "Ctrl+R"
             tooltip: page.lastRead
                 ? (page.lastRead.translated_title || page.lastRead.title || page.lastRead.key)
                   + ", chapter " + page.lastRead.resume_chapter + " (Ctrl+R)"
@@ -84,14 +82,11 @@ Kirigami.ScrollablePage {
             onTriggered: applicationWindow().addJob()
         },
         Kirigami.Action {
-            text: page.importing ? "Importing…" : "Import Old Folders"
+            text: applicationWindow().importing ? "Importing…" : "Import Old Folders"
             icon.name: "document-import"
-            enabled: !page.importing
+            enabled: !applicationWindow().importing
             displayHint: Kirigami.DisplayHint.AlwaysHide
-            onTriggered: {
-                page.importing = true
-                Backend.importLibrary("")
-            }
+            onTriggered: applicationWindow().importFolders()
         }
     ]
 
@@ -133,15 +128,6 @@ Kirigami.ScrollablePage {
         target: Backend
         function onQueueChanged() { if (!refresh.running) refresh.start() }
         function onLibraryChanged() { page.reload() }
-        function onImportFinished(result) {
-            page.importing = false
-            const value = applicationWindow().unwrap(result)
-            if (value !== null) {
-                applicationWindow().showPassiveNotification(
-                    "Imported " + value.imported.length + " novels"
-                    + (value.skipped > 0 ? ", skipped " + value.skipped + " folders" : ""))
-            }
-        }
     }
 
     NovelMenu {

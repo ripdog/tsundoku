@@ -1,6 +1,7 @@
 import QtCore
 import QtQuick
 import QtQuick.Controls as Controls
+import QtQuick.Layouts
 import org.kde.kirigami as Kirigami
 import nz.tsundoku.app
 
@@ -137,6 +138,52 @@ Kirigami.ApplicationWindow {
         openReader(novel.key, novel.resume_chapter)
     }
 
+    /// Opens the novel read last where it was left off, or goes back to it.
+    function continueLast() {
+        const home = unwrap(Backend.home())
+        if (home === null)
+            return
+        if (home.recent.length === 0)
+            showPassiveNotification("There is nothing to read yet")
+        else if (reader !== null && reader.novelKey === home.recent[0].key)
+            pageStack.currentIndex = pageStack.depth - 1
+        else
+            continueReading(home.recent[0])
+    }
+
+    /// Whether story folders are being imported.
+    property bool importing: false
+
+    /// Imports story folders from before the library.
+    function importFolders() {
+        importing = true
+        Backend.importLibrary("")
+    }
+
+    /// The job in progress, or null: one runs at a time.
+    property var currentJob: null
+
+    function updateCurrentJob() {
+        const response = JSON.parse(Backend.jobs())
+        currentJob = response.ok ? response.value.find(
+            job => ["running", "paused", "needs_review"].includes(job.state)) || null : null
+    }
+
+    Connections {
+        target: Backend
+        enabled: root.started
+        function onQueueChanged() { root.updateCurrentJob() }
+        function onImportFinished(result) {
+            root.importing = false
+            const value = root.unwrap(result)
+            if (value !== null) {
+                root.showPassiveNotification(
+                    "Imported " + value.imported.length + " novels"
+                    + (value.skipped > 0 ? ", skipped " + value.skipped + " folders" : ""))
+            }
+        }
+    }
+
     /// Queues a job for the chapters of a novel not yet in the library.
     function getNewChapters(url) {
         if (unwrap(Backend.enqueue(JSON.stringify({ url: url }))) !== null)
@@ -216,6 +263,53 @@ Kirigami.ApplicationWindow {
         onActivated: root.toggleNavigation()
     }
 
+    Kirigami.Action {
+        id: addJobAction
+        text: "Add Job…"
+        icon.name: "list-add"
+        shortcut: "Ctrl+N"
+        // Opening the dialog again would empty it.
+        enabled: root.started && !addJobDialog.visible
+        onTriggered: root.addJob()
+    }
+    Kirigami.Action {
+        id: continueAction
+        text: "Continue Reading"
+        icon.name: "media-playback-start"
+        shortcut: "Ctrl+R"
+        enabled: root.started
+        onTriggered: root.continueLast()
+    }
+    Kirigami.Action {
+        id: quitAction
+        text: "Quit"
+        icon.name: "application-exit"
+        shortcut: "Ctrl+Q"
+        onTriggered: root.close()
+    }
+
+    GlobalMenu {
+        id: globalMenu
+        addJobAction: addJobAction
+        continueAction: continueAction
+        quitAction: quitAction
+        job: root.currentJob
+    }
+
+    /// Opens the menu under its button, or with the sidebar away, in the window's corner.
+    function showMenu() {
+        if (globalDrawer.drawerOpen)
+            globalMenu.popup(menuButton, 0, menuButton.height)
+        else
+            globalMenu.popup(root.contentItem, 0, 0)
+    }
+
+    Shortcut {
+        sequence: "F10"
+        enabled: root.started
+        onActivated: root.showMenu()
+    }
+
     function copyText(text, what) {
         Backend.copyText(text)
         showPassiveNotification(what + " copied")
@@ -244,6 +338,7 @@ Kirigami.ApplicationWindow {
     }
 
     globalDrawer: Kirigami.GlobalDrawer {
+        id: globalDrawer
         isMenu: false
         modal: !root.wideScreen
         collapsible: true
@@ -263,6 +358,30 @@ Kirigami.ApplicationWindow {
         showHeaderWhenCollapsed: true
         // Nothing to show until a library is open.
         enabled: root.started
+
+        header: Controls.Control {
+            // As high as the pages' titles beside it.
+            implicitHeight: root.pageStack.globalToolBar.height
+            padding: Kirigami.Units.smallSpacing
+            contentItem: Controls.ToolButton {
+                id: menuButton
+                text: globalDrawer.collapsed ? "" : "Menu"
+                icon.name: "application-menu"
+                down: pressed || globalMenu.visible
+                onClicked: root.showMenu()
+                Accessible.name: "Menu"
+                Controls.ToolTip.text: "Menu (F10)"
+                Controls.ToolTip.visible: hovered && !globalMenu.visible
+                Controls.ToolTip.delay: Kirigami.Units.toolTipDelay
+            }
+        }
+
+        showContentWhenCollapsed: true
+        JobWidget {
+            Layout.fillWidth: true
+            job: root.currentJob
+            collapsed: globalDrawer.collapsed
+        }
         actions: [
             Kirigami.Action {
                 text: "Home"
@@ -393,6 +512,8 @@ Kirigami.ApplicationWindow {
     }
 
     Component.onCompleted: {
+        if (started)
+            updateCurrentJob()
         if (Backend.snapshotPath === "")
             return
         const page = Backend.snapshotPage
@@ -427,6 +548,8 @@ Kirigami.ApplicationWindow {
             showJobs()
             workingWatch.enabled = true
             return
+        } else if (page === "menu") {
+            Qt.callLater(showMenu)
         } else if (page === "add") {
             addJob("https://ncode.syosetu.com/n1234ab/")
         } else if (page === "library-menu" && novels.length > 0) {

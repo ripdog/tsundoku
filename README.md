@@ -19,7 +19,8 @@ A Japanese and Korean web novel downloader and translator supporting Syosetu, Ka
 - Desktop app (Linux, Qt/Kirigami): a home page with the five novels read last, one
   click from where you left off; a library sorted by last translated, date added, last
   read or title; a reader that flips between the translation and the original at the same
-  place, with scrolling keys and middle-click autoscroll; a job queue with in-app name review; and settings
+  place, with scrolling keys and middle-click autoscroll; a job queue with in-app name review,
+  its progress in sight on every page; and settings
 - A reading place for every chapter: read chapters are greyed out, ones left partway show how
   far you got, and "Continue Reading" opens the next one to read
 - A trash for novels you are done with, from which they can be restored or deleted for good
@@ -211,10 +212,14 @@ for the next novels.
 
 The app opens on Home, which lists the five novels you read last: click one to go on
 where you left off. It also has Add Novel, the library and how the job queue is doing.
-Continue Reading (Ctrl+R on Home or in the library) opens the chapter you were in, with
-the story's chapter list beside it. For more room, hide the chapter list with the button by the
-reader's title or F9, and shrink the navigation sidebar to icons with Close Sidebar or
-Shift+F9. The app remembers both, and the size of its window.
+The menu at the top of the navigation sidebar (F10) adds a job (Ctrl+N), continues reading
+(Ctrl+R), pauses the job in progress and more, whatever page is open. While a job runs, the
+foot of the sidebar shows what it is doing and how far it is; click there for the job queue.
+
+Continue Reading opens the chapter you were in, with the story's chapter list beside it.
+For more room, hide the chapter list with the button by the reader's title or F9, and
+shrink the navigation sidebar to icons with Close Sidebar or Shift+F9. The app remembers
+both, and the size of its window.
 
 #### Dictionary
 
@@ -664,7 +669,7 @@ cargo run -p tsundoku-desktop
 (with `QT_QPA_PLATFORM=offscreen` it needs no display). `TSUNDOKU_SNAPSHOT_PAGE` picks
 what to show: `library`, `novel`, `reader`, `original`, `names`, `jobs`, `finished-jobs`, `working` (a job partway
 through a chapter), `review`, `add`, `settings`, `prompts` (settings, scrolled to them),
-`trash`, `sync`, or the menus `library-menu` and `chapter-menu`. Qt sends its messages (QML errors
+`trash`, `sync`, or the menus `menu`, `library-menu` and `chapter-menu`. Qt sends its messages (QML errors
 included) to the journal unless `QT_FORCE_STDERR_LOGGING=1` is set.
 
 The app icon is drawn by `packaging/icon/draw.py`: edit it, then run
