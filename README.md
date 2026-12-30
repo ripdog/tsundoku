@@ -222,11 +222,12 @@ For more room, hide the chapter list with the button by the reader's title or F9
 shrink the navigation sidebar to icons with Close Sidebar or Shift+F9. The app remembers
 both, and the size of its window.
 
-To keep a character list or an earlier chapter in view, right-click it in the chapter list and
-choose Open in Second Pane. It opens on the right and stays there as you read on and move
-around the app, until you close it. Drag its edge to change its width. In a window too
-narrow for two panes it covers the other until you close it or go elsewhere. Looking things up there
-doesn't mark chapters as read or move your place. Keys go to the pane you clicked last.
+To keep a character list or an earlier chapter in view, right-click it in the chapter list
+and choose Open in Second Pane. It opens on the right and stays there as you read on and
+move around the app, until you close it. Drag its edge to change its width. In a window
+too narrow for two panes it covers the other until you close it or go elsewhere. Looking
+things up there doesn't mark chapters as read or move your place. Keys go to the pane you
+clicked last.
 
 #### Dictionary
 
