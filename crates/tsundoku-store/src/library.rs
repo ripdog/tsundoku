@@ -3,8 +3,8 @@
 use crate::clock::{DeviceId, Hlc};
 use crate::error::StoreError;
 use crate::model::{
-    BlobHash, ChapterSummary, NameChoice, NewTranslation, Novel, NovelActivity, NovelKey,
-    ReadingPosition, SourceChapter, Translation, TranslationId, TranslationSummary,
+    BlobHash, ChapterProgress, ChapterSummary, NameChoice, NewTranslation, Novel, NovelActivity,
+    NovelKey, ReadingPosition, SourceChapter, Translation, TranslationId, TranslationSummary,
 };
 use crate::ops::{Op, OpKind};
 use crate::schema;
@@ -27,6 +27,8 @@ pub struct Library {
 const META_DEVICE: &str = "device_id";
 const META_LAST_HLC: &str = "last_hlc";
 const META_NEXT_SEQ: &str = "next_seq";
+/// Set by the migration that added read marks, until they have been worked out.
+const META_GUESS_READ: &str = "guess_read_chapters";
 
 impl Library {
     /// Opens (creating if needed) the library at `path`.
@@ -92,12 +94,53 @@ impl Library {
             .transpose()?
             .unwrap_or(1);
 
-        Ok(Self {
+        let mut library = Self {
             connection,
             device,
             last_hlc,
             next_seq,
-        })
+        };
+        if meta(&library.connection, META_GUESS_READ)?.is_some() {
+            library.guess_read_chapters()?;
+        }
+        Ok(library)
+    }
+
+    /// Before chapters had read marks, only the last place in each novel was known.
+    /// The chapters before it are taken to have been read. The marks count from when
+    /// that place was recorded, so devices that work them out later change nothing.
+    fn guess_read_chapters(&mut self) -> Result<(), StoreError> {
+        for novel in self.novels()? {
+            let place: Option<(String, String)> = self
+                .connection
+                .query_row(
+                    "SELECT position, hlc FROM reading_positions WHERE novel = ?1",
+                    [novel.key.db_key()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let Some((position, hlc)) = place else {
+                continue;
+            };
+            let current = serde_json::from_str::<ReadingPosition>(&position)?.number;
+            let numbers: Vec<u32> = self
+                .chapters(&novel.key)?
+                .into_iter()
+                .map(|chapter| chapter.number)
+                .filter(|number| *number < current)
+                .collect();
+            if !numbers.is_empty() {
+                self.record(OpKind::ChaptersRead {
+                    novel: novel.key,
+                    numbers,
+                    read: true,
+                    as_of: Some(hlc.parse().map_err(StoreError::Invalid)?),
+                })?;
+            }
+        }
+        self.connection
+            .execute("DELETE FROM meta WHERE key = ?1", [META_GUESS_READ])?;
+        Ok(())
     }
 
     /// This installation's device id.
@@ -478,6 +521,37 @@ impl Library {
         Ok(())
     }
 
+    /// Marks chapters as read or unread, forgetting the places recorded in them.
+    /// Returns whether anything changed; chapters that already are so are left alone.
+    pub fn mark_chapters(
+        &mut self,
+        novel: &NovelKey,
+        numbers: &[u32],
+        read: bool,
+    ) -> Result<bool, StoreError> {
+        let progress = self.chapter_progress(novel)?;
+        let numbers: Vec<u32> = numbers
+            .iter()
+            .copied()
+            .filter(|number| {
+                let now = progress.get(number).cloned().unwrap_or_default();
+                now.read != read || now.position.is_some()
+            })
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if numbers.is_empty() {
+            return Ok(false);
+        }
+        self.record(OpKind::ChaptersRead {
+            novel: novel.clone(),
+            numbers,
+            read,
+            as_of: None,
+        })?;
+        Ok(true)
+    }
+
     // ----- Reads -----
 
     /// Looks up a novel.
@@ -816,6 +890,46 @@ impl Library {
         Ok(settings)
     }
 
+    /// How far each chapter has been read. Chapters never opened or marked are left out.
+    pub fn chapter_progress(
+        &self,
+        novel: &NovelKey,
+    ) -> Result<BTreeMap<u32, ChapterProgress>, StoreError> {
+        let mut progress: BTreeMap<u32, ChapterProgress> = BTreeMap::new();
+        let mut marked: HashMap<u32, String> = HashMap::new();
+        let mut statement = self
+            .connection
+            .prepare("SELECT number, read, hlc FROM chapter_marks WHERE novel = ?1")?;
+        let marks = statement.query_map([novel.db_key()], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?;
+        for mark in marks {
+            let (number, read, hlc) = mark?;
+            progress.entry(number).or_default().read = read;
+            marked.insert(number, hlc);
+        }
+        let mut statement = self
+            .connection
+            .prepare("SELECT number, position, hlc FROM chapter_positions WHERE novel = ?1")?;
+        let places = statement.query_map([novel.db_key()], |row| {
+            Ok((
+                row.get::<_, u32>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        for place in places {
+            let (number, position, hlc) = place?;
+            if marked.get(&number).is_some_and(|mark| *mark >= hlc) {
+                continue;
+            }
+            let entry = progress.entry(number).or_default();
+            entry.position = Some(serde_json::from_str(&position)?);
+            entry.position_at = Some(hlc.parse().map_err(StoreError::Invalid)?);
+        }
+        Ok(progress)
+    }
+
     /// The last recorded reading position in a novel.
     pub fn reading_position(
         &self,
@@ -1080,6 +1194,37 @@ fn apply(transaction: &Transaction<'_>, op: &Op) -> Result<(), StoreError> {
                  WHERE excluded.hlc > reading_positions.hlc",
                 params![novel.db_key(), serde_json::to_string(position)?, hlc],
             )?;
+            transaction.execute(
+                "INSERT INTO chapter_positions (novel, number, position, hlc)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (novel, number) DO UPDATE
+                 SET position = excluded.position, hlc = excluded.hlc
+                 WHERE excluded.hlc > chapter_positions.hlc",
+                params![
+                    novel.db_key(),
+                    position.number,
+                    serde_json::to_string(position)?,
+                    hlc
+                ],
+            )?;
+        }
+        OpKind::ChaptersRead {
+            novel,
+            numbers,
+            read,
+            as_of,
+        } => {
+            let counts_from = as_of.as_ref().map_or(hlc, Hlc::to_string);
+            for number in numbers {
+                transaction.execute(
+                    "INSERT INTO chapter_marks (novel, number, read, hlc)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT (novel, number) DO UPDATE
+                     SET read = excluded.read, hlc = excluded.hlc
+                     WHERE excluded.hlc > chapter_marks.hlc",
+                    params![novel.db_key(), number, read, counts_from],
+                )?;
+            }
         }
         OpKind::Setting { key, value } => {
             transaction.execute(
@@ -1092,4 +1237,95 @@ fn apply(transaction: &Transaction<'_>, op: &Op) -> Result<(), StoreError> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(number: u32, paragraph: u32) -> ReadingPosition {
+        ReadingPosition {
+            number,
+            paragraph,
+            fraction: 0.5,
+        }
+    }
+
+    /// Takes a library back to schema version 3, from before read marks.
+    fn before_read_marks(library: Library) {
+        library
+            .connection
+            .execute_batch(
+                "DROP TABLE chapter_positions; DROP TABLE chapter_marks; PRAGMA user_version = 3;",
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn upgrading_works_out_what_has_been_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.sqlite3");
+        let key = NovelKey::new("syosetu", "n1");
+        let mut library = Library::open(&path).unwrap();
+        for number in 1..=4 {
+            library
+                .add_source_chapter(&key, number, "題", None, &format!("本文{number}"))
+                .unwrap();
+        }
+        library.set_reading_position(&key, at(2, 1)).unwrap();
+        library.set_reading_position(&key, at(2, 8)).unwrap();
+        library.set_reading_position(&key, at(3, 4)).unwrap();
+        before_read_marks(library);
+
+        let library = Library::open(&path).unwrap();
+        let progress = library.chapter_progress(&key).unwrap();
+        assert!(progress[&1].read && progress[&2].read);
+        assert_eq!(progress[&2].position, None, "it was left behind when read");
+        assert!(!progress[&3].read);
+        assert_eq!(progress[&3].position, Some(at(3, 4)));
+        assert!(!progress.contains_key(&4));
+
+        // Only once: opening it again records nothing more.
+        let ops = library.last_local_seq();
+        drop(library);
+        assert_eq!(Library::open(&path).unwrap().last_local_seq(), ops);
+    }
+
+    #[test]
+    fn a_later_upgrade_does_not_undo_what_the_user_chose_since() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.sqlite3");
+        let key = NovelKey::new("syosetu", "n1");
+        let mut old = Library::open(&path).unwrap();
+        for number in 1..=2 {
+            old.add_source_chapter(&key, number, "題", None, &format!("本文{number}"))
+                .unwrap();
+        }
+        old.set_reading_position(&key, at(2, 0)).unwrap();
+
+        // The other device already knows read marks, and there chapter 1 is unread again.
+        let mut new = Library::open_in_memory().unwrap();
+        for op in old.ops_since(old.device(), 0).unwrap() {
+            for hash in op.kind.blobs() {
+                let data = old.blob(hash).unwrap().unwrap();
+                new.put_blob(&data).unwrap();
+            }
+            new.apply_remote(&op).unwrap();
+        }
+        new.mark_chapters(&key, &[1], true).unwrap();
+        new.mark_chapters(&key, &[1], false).unwrap();
+
+        before_read_marks(old);
+        let mut old = Library::open(&path).unwrap();
+        assert!(old.chapter_progress(&key).unwrap()[&1].read);
+        for op in old.ops_since(old.device(), 0).unwrap() {
+            new.apply_remote(&op).unwrap();
+        }
+        for op in new.ops_since(new.device(), 0).unwrap() {
+            old.apply_remote(&op).unwrap();
+        }
+        let progress = new.chapter_progress(&key).unwrap();
+        assert!(!progress[&1].read);
+        assert_eq!(progress, old.chapter_progress(&key).unwrap());
+    }
 }

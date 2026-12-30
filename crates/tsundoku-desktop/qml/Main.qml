@@ -137,6 +137,9 @@ Kirigami.ApplicationWindow {
             showPassiveNotification("Added to the job queue")
     }
 
+    /// The reader closed a chapter, or went on to another one, having saved the place.
+    signal chapterLeft(string novelKey)
+
     /// The reader, when it is open; it is always the last page.
     readonly property ReaderPage reader: pageStack.lastItem as ReaderPage
     readonly property bool reading: reader !== null && pageStack.currentItem === reader

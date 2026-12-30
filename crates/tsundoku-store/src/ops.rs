@@ -124,12 +124,27 @@ pub enum OpKind {
         /// Last chapter to scout.
         limit: Option<u32>,
     },
-    /// Records the reading position in a novel. Last-writer-wins.
+    /// Records the reading position in a novel, and in the chapter it is in.
+    /// Last-writer-wins, for the novel and for the chapter.
     ReadingPosition {
         /// Novel.
         novel: NovelKey,
         /// Position.
         position: ReadingPosition,
+    },
+    /// Marks chapters as read or unread. Last-writer-wins per chapter. A mark also
+    /// hides places recorded in those chapters before it.
+    ChaptersRead {
+        /// Novel.
+        novel: NovelKey,
+        /// Chapter numbers.
+        numbers: Vec<u32>,
+        /// Whether they have been read.
+        read: bool,
+        /// When the marks count from, if not from when the op was made: a guess about
+        /// the past must not beat what the user has chosen since.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        as_of: Option<Hlc>,
     },
     /// Sets a shared setting, such as an API model or prompt. Last-writer-wins per key.
     Setting {

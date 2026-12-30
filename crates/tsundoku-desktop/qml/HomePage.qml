@@ -143,7 +143,7 @@ Kirigami.ScrollablePage {
 
                     Controls.ToolTip.visible: hovered
                     Controls.ToolTip.delay: Kirigami.Units.toolTipDelay
-                    Controls.ToolTip.text: (modelData.position ? "Continue at chapter " : "Start at chapter ")
+                    Controls.ToolTip.text: (modelData.read_ms ? "Continue at chapter " : "Start at chapter ")
                         + modelData.resume_chapter + (index === 0 ? " (Ctrl+R)" : "")
 
                     TapHandler {

@@ -305,6 +305,18 @@ pub struct ReadingPosition {
     pub fraction: f32,
 }
 
+/// How far a chapter has been read.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ChapterProgress {
+    /// Whether it has been read to the end, or marked as read.
+    pub read: bool,
+    /// The place reached since it was last marked (as read or unread), if any. A
+    /// chapter that is read and has a place is being read again.
+    pub position: Option<ReadingPosition>,
+    /// When that place was recorded.
+    pub position_at: Option<Hlc>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

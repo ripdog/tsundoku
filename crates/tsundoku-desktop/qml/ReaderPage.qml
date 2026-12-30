@@ -108,7 +108,7 @@ Kirigami.ScrollablePage {
                + escapeHtml(text) + "</p>"
     }
 
-    /// Loads a chapter. Resumes at the saved position if it is in this chapter.
+    /// Loads a chapter. Resumes where it was left, if it was left partway.
     function load(chapter, translation) {
         dictionaryPopup.hide()
         const value = applicationWindow().unwrap(
@@ -116,6 +116,7 @@ Kirigami.ScrollablePage {
         if (value === null)
             return
         number = chapter
+        finished = false
         view = value
         translationId = value.translation_id || ""
         coming = value.coming
@@ -151,7 +152,20 @@ Kirigami.ScrollablePage {
             return
         savePosition()
         load(chapter, "")
+        applicationWindow().chapterLeft(novelKey)
     }
+
+    /// Whether the end of the chapter's text is in view.
+    function atEnd() {
+        // A translation still to come is what is there to be read, not the original.
+        if (pendingScroll !== null || coming !== null)
+            return false
+        const last = list.itemAtIndex(list.count - 1)
+        return last !== null && last.height > 0
+               && last.y + last.height <= list.contentY + list.height + 1
+    }
+    /// The chapter's end was recorded as reached, and the view is still there.
+    property bool finished: false
 
     /// The top visible row and how far through it the view is.
     function currentPosition() {
@@ -249,6 +263,13 @@ Kirigami.ScrollablePage {
     function savePosition() {
         if (view === null || rows.length === 0)
             return
+        if (atEnd()) {
+            if (!finished)
+                applicationWindow().unwrap(Backend.finishChapter(novelKey, number))
+            finished = true
+            return
+        }
+        finished = false
         const position = pendingScroll || currentPosition()
         Backend.savePosition(novelKey, number, translationId, showingOriginal,
                              position.row, position.fraction)
@@ -277,7 +298,10 @@ Kirigami.ScrollablePage {
     }
 
     Component.onCompleted: load(number, "")
-    Component.onDestruction: savePosition()
+    Component.onDestruction: {
+        savePosition()
+        applicationWindow().chapterLeft(novelKey)
+    }
 
     Timer {
         id: saveTimer

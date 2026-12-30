@@ -21,7 +21,7 @@ Controls.Menu {
     }
 
     Controls.Action {
-        text: menu.novel && menu.novel.position
+        text: menu.novel && menu.novel.read_ms
             ? "Continue Reading (Chapter " + menu.novel.resume_chapter + ")"
             : "Start Reading"
         icon.name: "media-playback-start"

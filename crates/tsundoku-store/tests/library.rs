@@ -423,3 +423,51 @@ fn activity_records_when_a_novel_was_added_translated_and_read() {
     let read = library.novel_activity(&novel()).unwrap().read_ms.unwrap();
     assert!(read >= activity.translated_ms.unwrap());
 }
+
+#[test]
+fn each_chapter_keeps_its_own_place_and_mark() {
+    let at = |number, paragraph| ReadingPosition {
+        number,
+        paragraph,
+        fraction: 0.25,
+    };
+    let mut a = Library::open_in_memory().unwrap();
+    a.set_reading_position(&novel(), at(1, 3)).unwrap();
+    a.set_reading_position(&novel(), at(2, 5)).unwrap();
+    let progress = a.chapter_progress(&novel()).unwrap();
+    assert_eq!(progress[&1].position, Some(at(1, 3)));
+    assert_eq!(progress[&2].position, Some(at(2, 5)));
+    assert!(!progress[&1].read);
+    assert_eq!(a.reading_position(&novel()).unwrap(), Some(at(2, 5)));
+
+    // A mark forgets the place; marking again changes nothing.
+    assert!(a.mark_chapters(&novel(), &[1, 1, 3], true).unwrap());
+    let ops = a.last_local_seq();
+    assert!(!a.mark_chapters(&novel(), &[1, 3], true).unwrap());
+    assert!(!a.mark_chapters(&novel(), &[9], false).unwrap());
+    assert_eq!(a.last_local_seq(), ops);
+    let progress = a.chapter_progress(&novel()).unwrap();
+    assert!(progress[&1].read && progress[&3].read);
+    assert_eq!(progress[&1].position, None);
+
+    // Reading it again keeps the mark, and gives it a place.
+    a.set_reading_position(&novel(), at(1, 1)).unwrap();
+    let again = a.chapter_progress(&novel()).unwrap()[&1].clone();
+    assert!(again.read);
+    assert_eq!(again.position, Some(at(1, 1)));
+
+    // The latest mark wins on every device, whatever order the ops arrive in.
+    let mut b = Library::open_in_memory().unwrap();
+    sync(&a, &mut b);
+    b.mark_chapters(&novel(), &[1, 2], false).unwrap();
+    let mut c = Library::open_in_memory().unwrap();
+    sync(&b, &mut c);
+    sync(&a, &mut c);
+    sync(&b, &mut a);
+    let merged = a.chapter_progress(&novel()).unwrap();
+    assert!(!merged[&1].read && merged[&1].position.is_none());
+    assert!(!merged[&2].read && merged[&2].position.is_none());
+    assert!(merged[&3].read);
+    assert_eq!(merged, b.chapter_progress(&novel()).unwrap());
+    assert_eq!(merged, c.chapter_progress(&novel()).unwrap());
+}

@@ -119,6 +119,36 @@ CREATE TABLE scout_limits (
     hlc          TEXT NOT NULL
 ) WITHOUT ROWID;
 "#,
+    // Reading places per chapter. The log has every place recorded so far. Chapters
+    // had no read marks: `Library::init` works those out when it finds the meta key.
+    r#"
+CREATE TABLE chapter_positions (
+    novel    TEXT    NOT NULL,
+    number   INTEGER NOT NULL,
+    position TEXT    NOT NULL,
+    hlc      TEXT    NOT NULL,
+    PRIMARY KEY (novel, number)
+) WITHOUT ROWID;
+
+CREATE TABLE chapter_marks (
+    novel  TEXT    NOT NULL,
+    number INTEGER NOT NULL,
+    read   INTEGER NOT NULL,
+    hlc    TEXT    NOT NULL,
+    PRIMARY KEY (novel, number)
+) WITHOUT ROWID;
+
+INSERT INTO chapter_positions (novel, number, position, hlc)
+SELECT json_extract(body, '$.kind.novel.site') || ':' || json_extract(body, '$.kind.novel.source_id'),
+       json_extract(body, '$.kind.position.number') AS number,
+       json_extract(body, '$.kind.position'),
+       max(hlc)
+FROM ops WHERE json_extract(body, '$.kind.op') = 'reading_position'
+GROUP BY 1, 2;
+
+INSERT INTO meta (key, value)
+SELECT 'guess_read_chapters', '1' WHERE EXISTS (SELECT 1 FROM reading_positions);
+"#,
 ];
 
 /// Newest schema version this build understands.

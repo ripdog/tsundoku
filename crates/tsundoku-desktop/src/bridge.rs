@@ -151,6 +151,26 @@ pub mod qobject {
             fraction: f64,
         ) -> QString;
 
+        /// Records that the reader reached the end of a chapter.
+        #[qinvokable]
+        #[cxx_name = "finishChapter"]
+        fn finish_chapter(self: Pin<&mut Backend>, key: &QString, number: i32) -> QString;
+
+        /// Marks chapters as read or unread. `numbers` is a JSON array.
+        #[qinvokable]
+        #[cxx_name = "markChapters"]
+        fn mark_chapters(
+            self: Pin<&mut Backend>,
+            key: &QString,
+            numbers: &QString,
+            read: bool,
+        ) -> QString;
+
+        /// Makes a chapter the one that "Continue Reading" opens.
+        #[qinvokable]
+        #[cxx_name = "setCurrentChapter"]
+        fn set_current_chapter(self: Pin<&mut Backend>, key: &QString, number: i32) -> QString;
+
         /// Shows a different translation of a chapter from now on.
         #[qinvokable]
         #[cxx_name = "preferTranslation"]
@@ -559,6 +579,38 @@ impl qobject::Backend {
                 fraction as f32,
             )
         })())
+    }
+
+    fn finish_chapter(self: Pin<&mut Self>, novel: &QString, number: i32) -> QString {
+        let result = (|| running()?.finish_chapter(&novel.to_string(), chapter(number)?))();
+        if matches!(result, Ok(true)) {
+            self.library_changed();
+        }
+        respond(result)
+    }
+
+    fn mark_chapters(
+        self: Pin<&mut Self>,
+        novel: &QString,
+        numbers: &QString,
+        read: bool,
+    ) -> QString {
+        let result = (|| {
+            let numbers: Vec<u32> = serde_json::from_str(&numbers.to_string())?;
+            running()?.mark_chapters(&novel.to_string(), &numbers, read)
+        })();
+        if result.is_ok() {
+            self.library_changed();
+        }
+        respond(result)
+    }
+
+    fn set_current_chapter(self: Pin<&mut Self>, novel: &QString, number: i32) -> QString {
+        let result = (|| running()?.set_current_chapter(&novel.to_string(), chapter(number)?))();
+        if result.is_ok() {
+            self.library_changed();
+        }
+        respond(result)
     }
 
     fn prefer_translation(

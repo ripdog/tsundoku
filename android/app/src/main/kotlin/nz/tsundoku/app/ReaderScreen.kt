@@ -9,16 +9,16 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.displayCutout
-import androidx.compose.foundation.layout.only
-import androidx.compose.foundation.layout.statusBars
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsTopHeight
 import androidx.compose.foundation.lazy.LazyColumn
@@ -47,11 +47,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -83,6 +84,7 @@ import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.sample
+import uniffi.tsundoku_ffi.Tsundoku
 
 /** Reader preferences: per device, like the desktop's. */
 private class ReaderPrefs(context: Context) {
@@ -109,6 +111,12 @@ private fun LazyListState.topRow(): Pair<Int, Float> {
     val scrolled = (layoutInfo.viewportStartOffset - first.offset).coerceAtLeast(0)
     val fraction = if (first.size > 0) (scrolled.toFloat() / first.size).coerceIn(0f, 1f) else 0f
     return (first.index - 1) to fraction
+}
+
+/** Whether the end of the chapter's text is in view: the row of buttons after it has come in. */
+private fun LazyListState.atEnd(): Boolean {
+    val last = layoutInfo.visibleItemsInfo.lastOrNull() ?: return false
+    return last.index == layoutInfo.totalItemsCount - 1
 }
 
 /** Scrolls so `row` (and `fraction` of it) is at the top. */
@@ -277,23 +285,29 @@ fun ReaderScreen(backend: Backend, navigator: Navigator, key: String, number: In
     // Go back to where the reader was, once per chapter.
     LaunchedEffect(view) {
         if (view == null || positioned) return@LaunchedEffect
-        positioned = true
         view.resumeRow?.let { list.scrollToRow(it, view.resumeFraction) }
+        positioned = true
     }
-    // Save the place a moment after scrolling stops.
+    // The call that records the place: the chapter is read once its end is in view.
+    val place by rememberUpdatedState<() -> (Tsundoku.() -> String)?> {
+        val (row, fraction) = list.topRow()
+        when {
+            view == null || !positioned -> null
+            // A translation still to come is what is there to be read, not the original.
+            list.atEnd() && view.coming == null -> { -> finishChapter(key, number.toUInt()) }
+            else -> { -> savePosition(key, number.toUInt(), view.translationId, original, row.toUInt(), fraction) }
+        }
+    }
+    // Record it a moment after scrolling stops, and on leaving.
     LaunchedEffect(view, original) {
         if (view == null) return@LaunchedEffect
         snapshotFlow { list.firstVisibleItemIndex to list.firstVisibleItemScrollOffset }
             .distinctUntilChanged()
             .debounce(800)
-            .collect {
-                val (row, fraction) = list.topRow()
-                runCatching {
-                    backend.perform {
-                        savePosition(key, number.toUInt(), view.translationId, original, row.toUInt(), fraction)
-                    }
-                }
-            }
+            .collect { place()?.let { call -> runCatching { backend.perform { call() } } } }
+    }
+    DisposableEffect(Unit) {
+        onDispose { place()?.let(backend::performOnLeaving) }
     }
 
     fun flip() {

@@ -58,8 +58,8 @@ Kirigami.ScrollablePage {
 
     function describe(novel) {
         let parts = [novel.translated + " of " + novel.chapters + " chapters translated"]
-        if (novel.position)
-            parts.push("reading chapter " + novel.position.number)
+        if (novel.read_ms && novel.resume_chapter !== null)
+            parts.push("reading chapter " + novel.resume_chapter)
         const sort = currentSort
         if (sort.field && novel[sort.field])
             parts.push(sort.verb + " " + applicationWindow().when(novel[sort.field]))
@@ -194,13 +194,13 @@ Kirigami.ScrollablePage {
                 Controls.ToolButton {
                     visible: row.modelData.resume_chapter !== null
                     icon.name: "media-playback-start"
-                    text: row.modelData.position ? "Continue" : "Start"
+                    text: row.modelData.read_ms ? "Continue" : "Start"
                     display: page.width > Kirigami.Units.gridUnit * 30
                         ? Controls.AbstractButton.TextBesideIcon : Controls.AbstractButton.IconOnly
                     onClicked: applicationWindow().continueReading(row.modelData)
                     Controls.ToolTip.visible: hovered
                     Controls.ToolTip.delay: Kirigami.Units.toolTipDelay
-                    Controls.ToolTip.text: (row.modelData.position ? "Continue at chapter " : "Start at chapter ")
+                    Controls.ToolTip.text: (row.modelData.read_ms ? "Continue at chapter " : "Start at chapter ")
                         + row.modelData.resume_chapter
                 }
             }

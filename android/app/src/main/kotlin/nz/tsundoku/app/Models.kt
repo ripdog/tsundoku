@@ -6,9 +6,6 @@ import kotlinx.serialization.Serializable
 // The views `tsundoku-app` returns as JSON. Field names follow the Rust structs.
 
 @Serializable
-data class ReadingPosition(val number: Int, val paragraph: Int, val fraction: Float)
-
-@Serializable
 data class NovelView(
     val key: String,
     val site: String,
@@ -18,8 +15,7 @@ data class NovelView(
     @SerialName("source_url") val sourceUrl: String? = null,
     val chapters: Int,
     val translated: Int,
-    val position: ReadingPosition? = null,
-    /** The chapter "Continue Reading" opens: the one read last, or the first. */
+    /** The chapter "Continue Reading" opens. */
     @SerialName("resume_chapter") val resumeChapter: Int? = null,
     @SerialName("added_ms") val addedMs: Long? = null,
     @SerialName("translated_ms") val translatedMs: Long? = null,
@@ -28,6 +24,9 @@ data class NovelView(
     @SerialName("scout_limit") val scoutLimit: Int? = null,
 ) {
     val displayTitle: String get() = translatedTitle ?: title ?: key
+
+    /** The chapter to go on reading at, once reading has started. */
+    val readingChapter: Int? get() = resumeChapter.takeIf { readMs != null }
 }
 
 /** Library orders; [value] is what the backend takes. */
@@ -57,6 +56,9 @@ data class ChapterItem(
     @SerialName("translated_title") val translatedTitle: String? = null,
     val translations: Int,
     @SerialName("source_url") val sourceUrl: String? = null,
+    val read: Boolean = false,
+    /** How much of it was read, if it was left partway. */
+    val percent: Int? = null,
 )
 
 @Serializable

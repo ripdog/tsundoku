@@ -319,6 +319,26 @@ impl App {
         })
     }
 
+    /// Records that the reader reached the end of a chapter. Returns whether the
+    /// chapter counts as read only from now on.
+    pub fn finish_chapter(&self, key: &str, number: u32) -> Result<bool> {
+        let key = views::parse_key(key)?;
+        self.library(|library| views::finish_chapter(library, &key, number))
+    }
+
+    /// Marks chapters as read or unread, forgetting the places in them. Returns whether
+    /// that changed anything.
+    pub fn mark_chapters(&self, key: &str, numbers: &[u32], read: bool) -> Result<bool> {
+        let key = views::parse_key(key)?;
+        self.library(|library| Ok(library.mark_chapters(&key, numbers, read)?))
+    }
+
+    /// Makes a chapter the one that "Continue Reading" opens.
+    pub fn set_current_chapter(&self, key: &str, number: u32) -> Result<()> {
+        let key = views::parse_key(key)?;
+        self.library(|library| views::set_current_chapter(library, &key, number))
+    }
+
     /// Shows a different translation of a chapter from now on.
     pub fn prefer_translation(&self, key: &str, number: u32, translation: &str) -> Result<()> {
         let key = views::parse_key(key)?;

@@ -14,7 +14,10 @@ use tsundoku_core::job::status::JobStatus;
 use tsundoku_core::llm::ProblemKind;
 use tsundoku_core::name_mapping::NamePart;
 use tsundoku_core::queue::{EntryState, QueueEntry};
-use tsundoku_store::{Library, Novel, NovelKey, ReadingPosition, Translation, TranslationId};
+use tsundoku_store::{
+    ChapterProgress, ChapterSummary, Library, Novel, NovelKey, ReadingPosition, Translation,
+    TranslationId,
+};
 
 /// Parses a novel key in `site:id` form.
 pub fn parse_key(key: &str) -> Result<NovelKey> {
@@ -43,10 +46,8 @@ pub struct NovelView {
     pub chapters: usize,
     /// Chapters with at least one translation.
     pub translated: usize,
-    /// Where the reader left off.
-    pub position: Option<ReadingPosition>,
-    /// The chapter "Continue Reading" opens: the one read last if it is still there,
-    /// otherwise the first. None without chapters.
+    /// The chapter "Continue Reading" opens: the one read last, or if that is finished,
+    /// the next that isn't (see [`resume_chapter`]). None without chapters.
     pub resume_chapter: Option<u32>,
     /// When it entered the library (ms since the Unix epoch).
     pub added_ms: Option<u64>,
@@ -61,12 +62,11 @@ pub struct NovelView {
 fn novel_view(library: &Library, novel: Novel) -> Result<NovelView> {
     let chapters = library.chapters(&novel.key)?;
     let activity = library.novel_activity(&novel.key)?;
-    let position = library.reading_position(&novel.key)?;
-    let resume_chapter = position
-        .as_ref()
-        .map(|position| position.number)
-        .filter(|number| chapters.iter().any(|chapter| chapter.number == *number))
-        .or_else(|| chapters.first().map(|chapter| chapter.number));
+    let read_last = library
+        .reading_position(&novel.key)?
+        .map(|position| position.number);
+    let progress = library.chapter_progress(&novel.key)?;
+    let resume_chapter = resume_chapter(&chapters, &progress, read_last);
     Ok(NovelView {
         added_ms: activity.added_ms,
         translated_ms: activity.translated_ms,
@@ -77,12 +77,67 @@ fn novel_view(library: &Library, novel: Novel) -> Result<NovelView> {
         source_id: novel.key.source_id.clone(),
         translated: chapters.iter().filter(|c| c.translations > 0).count(),
         chapters: chapters.len(),
-        position,
         resume_chapter,
         title: novel.title,
         translated_title: novel.translated_title,
         source_url: novel.source_url,
     })
+}
+
+/// The chapter to go on reading at. From the chapter read last, it is the first one
+/// not read to the end, starting with that chapter itself. If there is none, it is the
+/// chapter left partway most recently, then the first unread one anywhere. When
+/// everything has been read, it is the chapter read last, or the last chapter.
+fn resume_chapter(
+    chapters: &[ChapterSummary],
+    progress: &BTreeMap<u32, ChapterProgress>,
+    read_last: Option<u32>,
+) -> Option<u32> {
+    let unread = || {
+        chapters
+            .iter()
+            .map(|chapter| chapter.number)
+            .filter(|number| !progress.get(number).is_some_and(|chapter| chapter.read))
+    };
+    let read_last = read_last.filter(|last| chapters.iter().any(|c| c.number == *last));
+    read_last
+        .and_then(|last| unread().find(|number| *number >= last))
+        .or_else(|| {
+            unread()
+                .filter_map(|number| Some((progress.get(&number)?.position_at.as_ref()?, number)))
+                .max()
+                .map(|(_, number)| number)
+        })
+        .or_else(|| unread().next())
+        .or(read_last)
+        .or_else(|| chapters.last().map(|chapter| chapter.number))
+}
+
+/// How much of a chapter's text comes before `position`, in percent.
+fn percent_read(
+    library: &Library,
+    key: &NovelKey,
+    position: &ReadingPosition,
+) -> Result<Option<u8>> {
+    let Some(source) = library.source_chapter(key, position.number)? else {
+        return Ok(None);
+    };
+    let lengths: Vec<usize> = source
+        .paragraphs()
+        .iter()
+        .map(|line| line.trim().chars().count())
+        .collect();
+    let total: usize = lengths.iter().sum();
+    if total == 0 {
+        return Ok(None);
+    }
+    let paragraph = position.paragraph as usize;
+    let before: usize = lengths.iter().take(paragraph).sum();
+    let within =
+        lengths.get(paragraph).copied().unwrap_or(0) as f32 * position.fraction.clamp(0.0, 1.0);
+    // Only a chapter read to its end is 100% read, and that one is marked as read.
+    let percent = (before as f32 + within) * 100.0 / total as f32;
+    Ok(Some(percent.clamp(0.0, 99.0) as u8))
 }
 
 /// How to order the library.
@@ -283,6 +338,10 @@ pub struct ChapterItem {
     pub translations: usize,
     /// The chapter's page on its site, if known.
     pub source_url: Option<String>,
+    /// Whether it has been read to the end, or marked as read.
+    pub read: bool,
+    /// How far an unread chapter has been read, in percent, once past its beginning.
+    pub percent: Option<u8>,
 }
 
 /// A novel with its chapters.
@@ -300,17 +359,28 @@ pub fn novel(library: &Library, key: &NovelKey) -> Result<NovelDetail> {
         .novel(key)?
         .ok_or_else(|| anyhow!("{key} is not in the library"))?;
     let titles = library.current_titles(key)?;
+    let progress = library.chapter_progress(key)?;
     let chapters = library
         .chapters(key)?
         .into_iter()
-        .map(|chapter| ChapterItem {
-            translated_title: titles.get(&chapter.number).cloned(),
-            number: chapter.number,
-            title: chapter.title,
-            translations: chapter.translations,
-            source_url: chapter.source_url,
+        .map(|chapter| {
+            let progress = progress.get(&chapter.number);
+            let read = progress.is_some_and(|progress| progress.read);
+            let percent = match progress.and_then(|progress| progress.position.as_ref()) {
+                Some(position) if !read => percent_read(library, key, position)?,
+                _ => None,
+            };
+            Ok(ChapterItem {
+                translated_title: titles.get(&chapter.number).cloned(),
+                number: chapter.number,
+                title: chapter.title,
+                translations: chapter.translations,
+                source_url: chapter.source_url,
+                read,
+                percent: percent.filter(|percent| *percent > 0),
+            })
         })
-        .collect();
+        .collect::<Result<Vec<_>>>()?;
     Ok(NovelDetail {
         novel: novel_view(library, stored)?,
         chapters,
@@ -377,7 +447,7 @@ pub struct ReaderView {
     pub previous: Option<u32>,
     /// Next chapter with text.
     pub next: Option<u32>,
-    /// Row to resume at in the requested view, if the reader was in this chapter.
+    /// Row to resume at in the requested view, if the chapter was left partway.
     pub resume_row: Option<u32>,
     /// How far through that row.
     pub resume_fraction: f32,
@@ -445,8 +515,12 @@ pub fn reader(
     let previous = numbers.iter().rev().find(|n| **n < number).copied();
     let next = numbers.iter().find(|n| **n > number).copied();
 
-    let (resume_row, resume_fraction) = match library.reading_position(key)? {
-        Some(position) if position.number == number => {
+    let place = library
+        .chapter_progress(key)?
+        .remove(&number)
+        .and_then(|progress| progress.position);
+    let (resume_row, resume_fraction) = match place {
+        Some(position) => {
             let target = if original || shown.is_none() {
                 row_for_source(&lines, position.paragraph).map(|row| (row, position.fraction))
             } else {
@@ -459,7 +533,7 @@ pub fn reader(
                 None => (None, 0.0),
             }
         }
-        _ => (None, 0.0),
+        None => (None, 0.0),
     };
 
     let stored = library.novel(key)?;
@@ -629,9 +703,53 @@ pub fn save_position(
         fraction: (fraction * 100.0).round() / 100.0,
     };
     // Skip writes that change nothing; each one is an op that will be synced.
-    if library.reading_position(key)?.as_ref() != Some(&position) {
+    let kept = library
+        .chapter_progress(key)?
+        .remove(&number)
+        .and_then(|progress| progress.position);
+    if kept.as_ref() != Some(&position) || last_read(library, key)? != Some(number) {
         library.set_reading_position(key, position)?;
     }
+    Ok(())
+}
+
+/// The chapter read last.
+fn last_read(library: &Library, key: &NovelKey) -> Result<Option<u32>> {
+    Ok(library
+        .reading_position(key)?
+        .map(|position| position.number))
+}
+
+fn start_of(number: u32) -> ReadingPosition {
+    ReadingPosition {
+        number,
+        paragraph: 0,
+        fraction: 0.0,
+    }
+}
+
+/// Records that the reader reached the end of a chapter. Returns whether that is news.
+pub fn finish_chapter(library: &mut Library, key: &NovelKey, number: u32) -> Result<bool> {
+    if last_read(library, key)? != Some(number) {
+        library.set_reading_position(key, start_of(number))?;
+    }
+    Ok(library.mark_chapters(key, &[number], true)?)
+}
+
+/// Makes a chapter the one that reading goes on at, keeping the place in it if it was
+/// left partway.
+pub fn set_current_chapter(library: &mut Library, key: &NovelKey, number: u32) -> Result<()> {
+    let progress = library
+        .chapter_progress(key)?
+        .remove(&number)
+        .unwrap_or_default();
+    let place = if progress.read {
+        library.mark_chapters(key, &[number], false)?;
+        None
+    } else {
+        progress.position
+    };
+    library.set_reading_position(key, place.unwrap_or_else(|| start_of(number)))?;
     Ok(())
 }
 
@@ -997,7 +1115,90 @@ mod tests {
     }
 
     #[test]
-    fn continuing_opens_the_chapter_read_last_or_the_first() {
+    fn continuing_skips_finished_chapters() {
+        let (mut library, _, _) = library();
+        for number in 3..=5 {
+            library
+                .add_source_chapter(&key(), number, "題", None, "一\n二")
+                .unwrap();
+        }
+        let resume =
+            |library: &Library| novels(library, LibrarySort::Title).unwrap()[0].resume_chapter;
+        let read = |library: &mut Library, number, row| {
+            save_position(library, &key(), number, None, true, row, 0.5).unwrap();
+        };
+
+        // Partway through, then finished.
+        read(&mut library, 1, 1);
+        assert_eq!(resume(&library), Some(1));
+        assert!(finish_chapter(&mut library, &key(), 1).unwrap());
+        assert!(!finish_chapter(&mut library, &key(), 1).unwrap());
+        assert_eq!(resume(&library), Some(2));
+
+        // Looking something up in a finished chapter loses nothing.
+        finish_chapter(&mut library, &key(), 2).unwrap();
+        read(&mut library, 3, 1);
+        read(&mut library, 1, 0);
+        assert_eq!(resume(&library), Some(3));
+
+        // At the end, back to the one left partway, then to one skipped.
+        finish_chapter(&mut library, &key(), 5).unwrap();
+        assert_eq!(resume(&library), Some(3));
+        library.mark_chapters(&key(), &[3], true).unwrap();
+        assert_eq!(resume(&library), Some(4));
+
+        // Everything read: the one read last.
+        library.mark_chapters(&key(), &[4], true).unwrap();
+        assert_eq!(resume(&library), Some(5));
+
+        // Chosen by hand, a finished chapter is there to be read again.
+        set_current_chapter(&mut library, &key(), 2).unwrap();
+        assert_eq!(resume(&library), Some(2));
+        assert!(!novel(&library, &key()).unwrap().chapters[1].read);
+    }
+
+    #[test]
+    fn choosing_the_current_chapter_keeps_the_place_in_it() {
+        let (mut library, _, _) = library();
+        save_position(&mut library, &key(), 1, None, true, 2, 0.5).unwrap();
+        save_position(&mut library, &key(), 2, None, true, 0, 0.0).unwrap();
+        set_current_chapter(&mut library, &key(), 1).unwrap();
+        let view = novel(&library, &key()).unwrap();
+        assert_eq!(view.novel.resume_chapter, Some(1));
+        let view = reader(&library, &key(), 1, None, true).unwrap();
+        assert_eq!((view.resume_row, view.resume_fraction), (Some(2), 0.5));
+    }
+
+    #[test]
+    fn chapters_say_how_far_they_were_read() {
+        let (mut library, _, _) = library();
+        let chapter = |library: &Library| {
+            let chapter = novel(library, &key()).unwrap().chapters.remove(0);
+            (chapter.read, chapter.percent)
+        };
+        assert_eq!(chapter(&library), (false, None));
+        // Opened, and no more.
+        save_position(&mut library, &key(), 1, None, true, 0, 0.0).unwrap();
+        assert_eq!(chapter(&library), (false, None));
+        // One and a half of three one-character lines.
+        save_position(&mut library, &key(), 1, None, true, 1, 0.5).unwrap();
+        assert_eq!(chapter(&library), (false, Some(50)));
+        // The last line is on top, but its end has not been seen.
+        save_position(&mut library, &key(), 1, None, true, 2, 1.0).unwrap();
+        assert_eq!(chapter(&library), (false, Some(99)));
+        finish_chapter(&mut library, &key(), 1).unwrap();
+        assert_eq!(chapter(&library), (true, None));
+        // Finished chapters open at the beginning, and stay read while read again.
+        let view = reader(&library, &key(), 1, None, true).unwrap();
+        assert_eq!(view.resume_row, None);
+        save_position(&mut library, &key(), 1, None, true, 1, 0.0).unwrap();
+        assert_eq!(chapter(&library), (true, None));
+        library.mark_chapters(&key(), &[1], false).unwrap();
+        assert_eq!(chapter(&library), (false, None));
+    }
+
+    #[test]
+    fn continuing_opens_the_chapter_left_last_or_the_first() {
         let (mut library, _, _) = library();
         let resume =
             |library: &Library| novels(library, LibrarySort::Title).unwrap()[0].resume_chapter;
@@ -1009,9 +1210,9 @@ mod tests {
         };
         library.set_reading_position(&key(), at(2)).unwrap();
         assert_eq!(resume(&library), Some(2));
-        // A position in a chapter the library no longer has falls back to the first.
+        // A position in a chapter the library doesn't have falls back to the one before.
         library.set_reading_position(&key(), at(9)).unwrap();
-        assert_eq!(resume(&library), Some(1));
+        assert_eq!(resume(&library), Some(2));
 
         let mut empty = Library::open_in_memory().unwrap();
         empty

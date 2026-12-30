@@ -20,6 +20,8 @@ A Japanese and Korean web novel downloader and translator supporting Syosetu, Ka
   click from where you left off; a library sorted by last translated, date added, last
   read or title; a reader that flips between the translation and the original at the same
   place, with scrolling keys and middle-click autoscroll; a job queue with in-app name review; and settings
+- A reading place for every chapter: read chapters are greyed out, ones left partway show how
+  far you got, and "Continue Reading" opens the next one to read
 - Offline Japanese dictionary in the desktop reader: point at a word in original text to see
   what it means, however it is inflected
 - Android app (Android 13+, phone and tablet) with the same library, reader, jobs, name
@@ -181,6 +183,15 @@ tsundoku library new      # start an empty library there
 
 A moved library leaves its old file behind as `library.sqlite3.moved`, to delete once
 you're happy. The job queue and dictionaries stay in `~/.local/share/Tsundoku`.
+
+#### What Counts as Read
+
+Both apps keep your place in each chapter. A chapter is read once the end of its text has been
+on the screen; its title is then greyed out in the chapter list, and one left partway shows
+how much of it you have read. "Continue Reading" opens the first unread chapter from the one
+you read last on, at your place in it. Right-click a chapter (or press and hold it on Android)
+to mark it as read or unread, or to select several: on the desktop, Ctrl+click and Shift+click
+select too. Read chapters and places sync between devices.
 
 #### Reading in the Desktop App
 

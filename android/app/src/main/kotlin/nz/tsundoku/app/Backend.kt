@@ -68,6 +68,14 @@ class Backend private constructor(val core: Tsundoku, private val changes: Mutab
         raw(call)
     }
 
+    /** Runs a call that must finish even though its screen is closing, then has the others refresh. */
+    fun performOnLeaving(call: Tsundoku.() -> String) {
+        scope.launch {
+            runCatching { perform(call) }
+            changes.tryEmit(Change.Library)
+        }
+    }
+
     inline fun <reified T> encode(value: T): String = json.encodeToString(value)
 
     companion object {

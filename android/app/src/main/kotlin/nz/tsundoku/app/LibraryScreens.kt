@@ -2,6 +2,7 @@ package nz.tsundoku.app
 
 import android.content.ClipData
 import android.content.ClipboardManager
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Box
@@ -18,9 +19,12 @@ import androidx.compose.material.icons.automirrored.outlined.Sort
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.BookmarkAdd
 import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.Checklist
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Description
+import androidx.compose.material.icons.outlined.DoneAll
 import androidx.compose.material.icons.outlined.EditNote
 import androidx.compose.material.icons.outlined.FormatListNumbered
 import androidx.compose.material.icons.outlined.MoreVert
@@ -28,8 +32,11 @@ import androidx.compose.material.icons.outlined.OpenInBrowser
 import androidx.compose.material.icons.outlined.People
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.RemoveDone
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.SelectAll
 import androidx.compose.material.icons.outlined.Translate
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -39,6 +46,8 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
+import androidx.compose.material3.ListItemDefaults
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -54,6 +63,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
@@ -155,7 +165,7 @@ fun LibraryScreen(backend: Backend, navigator: Navigator) {
                                     listOfNotNull(
                                         novel.title?.takeIf { novel.translatedTitle != null },
                                         "${siteName(novel.site)} · ${novel.translated} of ${novel.chapters} translated",
-                                        novel.position?.let { "reading chapter ${it.number}" },
+                                        novel.readingChapter?.let { "reading chapter $it" },
                                         sort.time(novel)?.let { "${sort.verb} ${relativeTime(it)}" },
                                     ).joinToString(" · "),
                                     maxLines = 2,
@@ -194,12 +204,27 @@ fun NovelScreen(backend: Backend, navigator: Navigator, key: String) {
     var draft by remember { mutableStateOf<JobDraft?>(null) }
     var overflow by remember { mutableStateOf(false) }
     var menuFor by remember { mutableStateOf<Int?>(null) }
+    // The chapters picked, while picking some.
+    var selected by remember { mutableStateOf<Set<Int>?>(null) }
+    BackHandler(enabled = selected != null) { selected = null }
+    fun mark(numbers: Set<Int>, read: Boolean) = scope.act(snackbar, then = { selected = null }) {
+        backend.perform { markChapters(key, numbers.map { it.toUInt() }, read) }
+    }
     val novel = detail.value?.novel
     val context = LocalContext.current
     val uriHandler = LocalUriHandler.current
 
     Scaffold(
         topBar = {
+            selected?.let { picked ->
+                SelectionBar(
+                    count = picked.size,
+                    onClose = { selected = null },
+                    onSelectAll = { selected = detail.value?.chapters.orEmpty().map { it.number }.toSet() },
+                    onMark = { read -> mark(picked, read) },
+                )
+                return@Scaffold
+            }
             TopAppBar(
                 navigationIcon = { BackButton { navigator.back() } },
                 title = { Text(novel?.displayTitle ?: "", maxLines = 1, overflow = TextOverflow.Ellipsis) },
@@ -237,12 +262,12 @@ fun NovelScreen(backend: Backend, navigator: Navigator, key: String) {
         snackbarHost = { SnackbarHost(snackbar) },
         floatingActionButton = {
             val chapters = detail.value?.chapters.orEmpty()
-            if (chapters.isNotEmpty()) {
-                val number = novel?.position?.number ?: chapters.first().number
+            if (chapters.isNotEmpty() && selected == null) {
+                val number = novel?.resumeChapter ?: chapters.first().number
                 ExtendedFloatingActionButton(
                     onClick = { navigator.push(Screen.Reader(key, number)) },
                     icon = { Icon(Icons.Outlined.PlayArrow, contentDescription = null) },
-                    text = { Text(if (novel?.position != null) "Continue" else "Start Reading") },
+                    text = { Text(if (novel?.readingChapter != null) "Continue" else "Start Reading") },
                 )
             }
         },
@@ -254,7 +279,7 @@ fun NovelScreen(backend: Backend, navigator: Navigator, key: String) {
                         novel.title?.let { Text(it, style = MaterialTheme.typography.titleMedium) }
                         Text(
                             "${siteName(novel.site)} · ${novel.translated} of ${novel.chapters} chapters translated" +
-                                (novel.position?.let { " · reading chapter ${it.number}" } ?: ""),
+                                (novel.readingChapter?.let { " · reading chapter $it" } ?: ""),
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -262,16 +287,31 @@ fun NovelScreen(backend: Backend, navigator: Navigator, key: String) {
                     HorizontalDivider()
                 }
                 items(chapters, key = { it.number }) { chapter ->
+                    val picked = selected?.contains(chapter.number)
+                    fun toggle() {
+                        val now = selected.orEmpty()
+                        selected = if (chapter.number in now) now - chapter.number else now + chapter.number
+                    }
                     Box {
                         ListItem(
+                            colors = if (picked == true) {
+                                ListItemDefaults.colors(containerColor = MaterialTheme.colorScheme.secondaryContainer)
+                            } else {
+                                ListItemDefaults.colors()
+                            },
                             modifier = Modifier.combinedClickable(
-                                onClickLabel = "Read",
-                                onLongClickLabel = "More actions",
-                                onLongClick = { menuFor = chapter.number },
-                                onClick = { navigator.push(Screen.Reader(key, chapter.number)) },
+                                onClickLabel = if (picked != null) "Select" else "Read",
+                                onLongClickLabel = if (picked != null) "Select" else "More actions",
+                                onLongClick = { if (picked != null) toggle() else menuFor = chapter.number },
+                                onClick = {
+                                    if (picked != null) toggle() else navigator.push(Screen.Reader(key, chapter.number))
+                                },
                             ),
                             leadingContent = {
-                                if (chapter.number in activity) {
+                                if (picked != null) {
+                                    // The row takes the taps.
+                                    Checkbox(picked, onCheckedChange = null)
+                                } else if (chapter.number in activity) {
                                     CircularProgressIndicator(Modifier.size(24.dp).padding(2.dp), strokeWidth = 2.dp)
                                 } else {
                                     Icon(
@@ -281,15 +321,20 @@ fun NovelScreen(backend: Backend, navigator: Navigator, key: String) {
                                 }
                             },
                             headlineContent = {
-                                Text("${chapter.number}. ${chapter.translatedTitle ?: chapter.title}", maxLines = 2)
+                                Text(
+                                    "${chapter.number}. ${chapter.translatedTitle ?: chapter.title}",
+                                    color = if (chapter.read) LocalContentColor.current.copy(alpha = 0.55f) else Color.Unspecified,
+                                    maxLines = 2,
+                                )
                             },
                             supportingContent = {
                                 Text(
                                     listOfNotNull(
-                                        chapter.title.takeIf { chapter.translatedTitle != null },
-                                        activity[chapter.number]?.status ?: when (chapter.translations) {
-                                            0 -> "Not translated"
-                                            1 -> "Translated"
+                                        chapter.percent?.let { "$it% read" },
+                                        activity[chapter.number]?.status ?: when {
+                                            chapter.translations == 0 -> "Not translated"
+                                            chapter.percent != null -> null
+                                            chapter.translations == 1 -> "Translated"
                                             else -> "${chapter.translations} translations"
                                         },
                                     ).joinToString(" · "),
@@ -306,11 +351,12 @@ fun NovelScreen(backend: Backend, navigator: Navigator, key: String) {
                             navigator = navigator,
                             onJob = { draft = it },
                             onSetCurrent = {
-                                // The start of the chapter, in source paragraphs.
-                                scope.act(snackbar, success = "Now reading chapter ${chapter.number}", then = { detail.reload() }) {
-                                    backend.perform { savePosition(key, chapter.number.toUInt(), null, true, 0u, 0f) }
+                                scope.act(snackbar, success = "Now reading chapter ${chapter.number}") {
+                                    backend.perform { setCurrentChapter(key, chapter.number.toUInt()) }
                                 }
                             },
+                            onMark = { read -> mark(setOf(chapter.number), read) },
+                            onSelect = ::toggle,
                         )
                     }
                 }
@@ -401,7 +447,7 @@ private fun NovelMenu(
     DropdownMenu(expanded = expanded, onDismissRequest = onDismiss) {
         val resume = novel.resumeChapter
         MenuEntry(
-            if (novel.position != null && resume != null) "Continue Reading (Chapter $resume)" else "Start Reading",
+            if (novel.readingChapter != null) "Continue Reading (Chapter $resume)" else "Start Reading",
             Icons.Outlined.PlayArrow,
             onDismiss,
             enabled = resume != null,
@@ -425,6 +471,27 @@ private fun NovelMenu(
     }
 }
 
+/** The top bar while picking chapters: how many, and what to do with them. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SelectionBar(count: Int, onClose: () -> Unit, onSelectAll: () -> Unit, onMark: (read: Boolean) -> Unit) {
+    TopAppBar(
+        navigationIcon = {
+            IconButton(onClick = onClose) { Icon(Icons.Outlined.Close, contentDescription = "Stop selecting") }
+        },
+        title = { Text("$count selected", maxLines = 1) },
+        actions = {
+            IconButton(onClick = onSelectAll) { Icon(Icons.Outlined.SelectAll, contentDescription = "Select all") }
+            IconButton(onClick = { onMark(true) }, enabled = count > 0) {
+                Icon(Icons.Outlined.DoneAll, contentDescription = "Mark as read")
+            }
+            IconButton(onClick = { onMark(false) }, enabled = count > 0) {
+                Icon(Icons.Outlined.RemoveDone, contentDescription = "Mark as unread")
+            }
+        },
+    )
+}
+
 /** A chapter's long-press menu. */
 @Composable
 private fun ChapterMenu(
@@ -435,6 +502,8 @@ private fun ChapterMenu(
     navigator: Navigator,
     onJob: (JobDraft) -> Unit,
     onSetCurrent: () -> Unit,
+    onMark: (read: Boolean) -> Unit,
+    onSelect: () -> Unit,
 ) {
     val context = LocalContext.current
     val uriHandler = LocalUriHandler.current
@@ -450,9 +519,17 @@ private fun ChapterMenu(
             "Set as Current Chapter",
             Icons.Outlined.BookmarkAdd,
             onDismiss,
-            enabled = novel.position?.number != chapter.number,
+            enabled = novel.readingChapter != chapter.number,
             action = onSetCurrent,
         )
+        HorizontalDivider()
+        if (!chapter.read) {
+            MenuEntry("Mark as Read", Icons.Outlined.DoneAll, onDismiss) { onMark(true) }
+        }
+        if (chapter.read || chapter.percent != null) {
+            MenuEntry("Mark as Unread", Icons.Outlined.RemoveDone, onDismiss) { onMark(false) }
+        }
+        MenuEntry("Select", Icons.Outlined.Checklist, onDismiss, action = onSelect)
         HorizontalDivider()
         MenuEntry(
             if (translated) "Translate Again…" else "Translate…",

@@ -112,6 +112,16 @@ fn optional(text: Option<String>) -> Option<String> {
     text.filter(|text| !text.is_empty())
 }
 
+impl Tsundoku {
+    /// The envelope of something that changed the library, telling the app if it worked.
+    fn changing<T: serde::Serialize>(&self, result: anyhow::Result<T>) -> String {
+        if result.is_ok() {
+            self.listener.library_changed();
+        }
+        respond(result)
+    }
+}
+
 #[uniffi::export]
 impl Tsundoku {
     /// Starts the app with its files in `config_dir` and `data_dir` (both inside the
@@ -262,13 +272,28 @@ impl Tsundoku {
         ))
     }
 
-    /// Shows a different translation of a chapter from now on.
-    pub fn prefer_translation(&self, key: String, number: u32, translation: String) -> String {
-        let result = self.app.prefer_translation(&key, number, &translation);
-        if result.is_ok() {
+    /// Records that the reader reached the end of a chapter.
+    pub fn finish_chapter(&self, key: String, number: u32) -> String {
+        let result = self.app.finish_chapter(&key, number);
+        if matches!(result, Ok(true)) {
             self.listener.library_changed();
         }
         respond(result)
+    }
+
+    /// Marks chapters as read or unread.
+    pub fn mark_chapters(&self, key: String, numbers: Vec<u32>, read: bool) -> String {
+        self.changing(self.app.mark_chapters(&key, &numbers, read))
+    }
+
+    /// Makes a chapter the one that "Continue Reading" opens.
+    pub fn set_current_chapter(&self, key: String, number: u32) -> String {
+        self.changing(self.app.set_current_chapter(&key, number))
+    }
+
+    /// Shows a different translation of a chapter from now on.
+    pub fn prefer_translation(&self, key: String, number: u32, translation: String) -> String {
+        self.changing(self.app.prefer_translation(&key, number, &translation))
     }
 
     /// A novel's names.
@@ -284,13 +309,10 @@ impl Tsundoku {
         english: Option<String>,
         part: String,
     ) -> String {
-        let result = self
-            .app
-            .set_name(&key, &original, english.as_deref(), &part);
-        if result.is_ok() {
-            self.listener.library_changed();
-        }
-        respond(result)
+        self.changing(
+            self.app
+                .set_name(&key, &original, english.as_deref(), &part),
+        )
     }
 
     /// Every unfinished job, in the order they run.
